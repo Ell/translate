@@ -277,6 +277,7 @@ impl Platform for Sway {
             // Deadlines: act once the burst of events has settled.
             let mut monitors_due: Option<Instant> = None;
             let mut focus_due: Option<Instant> = None;
+            let mut refused = false;
             'connection: loop {
                 match stream.read(&mut chunk) {
                     Ok(0) => break, // Sway restarted
@@ -295,7 +296,15 @@ impl Platform for Sway {
                                 focus_due = Some(Instant::now() + FOCUS_SETTLE);
                             }
                         }
-                        Ok(Some(_)) => {} // the subscribe reply
+                        Ok(Some((SUBSCRIBE, payload))) => {
+                            let ok = serde_json::from_slice::<serde_json::Value>(&payload)
+                                .is_ok_and(|reply| reply["success"] == true);
+                            if !ok {
+                                refused = true;
+                                break 'connection;
+                            }
+                        }
+                        Ok(Some(_)) => {}
                         Ok(None) => break,
                         Err(_) => break 'connection,
                     }
@@ -314,11 +323,20 @@ impl Platform for Sway {
                     }
                 }
             }
-            std::thread::sleep(MONITOR_SETTLE);
+            // The connection is gone (Sway restarted, or dropped a slow
+            // client); what happened meanwhile went unseen.
+            std::thread::sleep(if refused { RECONNECT } else { MONITOR_SETTLE });
+            if !sink(Event::OutputsChanged) {
+                return;
+            }
         }
     }
 
     fn open_stream(&self, win: &Window, local_rect: (u32, u32, u32, u32)) -> Result<Box<dyn FrameStream>> {
+        // Sway before 1.11 has no identifiers; "" would match any window.
+        if win.identifier.is_empty() {
+            bail!("this Sway does not identify its windows for capture (needs 1.12)");
+        }
         Ok(Box::new(capture_toplevel::CaptureStream::open_with_window(win, local_rect)?))
     }
 
