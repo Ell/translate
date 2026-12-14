@@ -39,7 +39,8 @@ these commands and suggests binds for the ones without a key).
                           already running, re-register its tray icon
 
 Daemon commands (* = starts the daemon if it isn't running):
-  select                * drag-select a region with slurp, then translate it
+  select                * drag-select a region (slurp; built in on X11), then
+                          translate it
   auto                  * find the focused game window's dialogue box (watches
                           it for up to 6 s; whole window if none), then
                           translate it
@@ -57,8 +58,8 @@ Daemon commands (* = starts the daemon if it isn't running):
                           hold key: bind press to `peek on`, release to
                           `peek off`
   copy-jp                 copy the shown Japanese (all boxes, reading order)
-  copy-en                 copy the shown English to the clipboard (wl-copy
-                          --sensitive); fails if nothing is shown
+  copy-en                 copy the shown English to the clipboard, marked
+                          sensitive; fails if nothing is shown
   forget                  forget the session's names, context and cached
                           translations and dub audio (also done on profile
                           switch)
@@ -114,22 +115,9 @@ Dev tools:
 ";
 
 fn run_select() -> CliResult {
-    use std::process::Command;
-    if which("slurp").is_none() {
-        return Err("slurp not found (pacman -S slurp / apt install slurp)".into());
-    }
-    let out = Command::new("slurp").arg("-d").output()?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("selection cancelled") || out.stderr.is_empty() {
-            return Ok(());
-        }
-        return Err(format!("slurp exited {}: {}", out.status, stderr).into());
-    }
-    let region = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if region.is_empty() {
-        return Ok(());
-    }
+    let Some(region) = platform::get().select_region().map_err(|e| format!("{e:#}"))? else {
+        return Ok(()); // cancelled
+    };
     ipc::send_cli(&format!("set-region {region}"))?;
     Ok(())
 }
@@ -516,14 +504,6 @@ fn fill_alpha(img: &mut image::RgbaImage, x: u32, y: u32, w: u32, h: u32, rgb: [
 
 // ---------------------------------------------------------------------------
 
-fn which(bin: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .map(|d| d.join(bin))
-        .find(|p| p.is_file())
-}
-
 fn main() -> ExitCode {
     reexec_with_absolute_argv0();
     // mistral.rs captures CUDA graphs lazily (first use of each batch shape);
@@ -533,6 +513,14 @@ fn main() -> ExitCode {
     if std::env::var_os("MISTRALRS_CUDA_GRAPHS").is_none() {
         // SAFETY: still single-threaded here (before any thread is spawned).
         unsafe { std::env::set_var("MISTRALRS_CUDA_GRAPHS", "0") };
+    }
+    // X11 works in pixels (capture, window geometry, the overlay's shape):
+    // keep winit's logical px equal to them for the overlay window. The
+    // settings window keeps the desktop's scale.
+    let settings = std::env::args().nth(1).is_some_and(|a| a == "settings");
+    if !settings && std::env::var_os("WINIT_X11_SCALE_FACTOR").is_none() {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("WINIT_X11_SCALE_FACTOR", "1") };
     }
     // Privacy: never install a log/tracing subscriber (no env_logger, no
     // mistralrs `.with_logging()`). iced_graphics trace-logs every rendered

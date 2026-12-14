@@ -5,10 +5,11 @@
 //
 // Backends: Hyprland (hyprctl + its event socket, Wayland capture
 // protocols) and X11 (EWMH, RandR, Composite; any window manager). The
-// overlay surface itself is still layer-shell (overlay.rs).
+// overlay surface is overlay.rs's: layer-shell, or an X11 window shaped
+// through `x11::set_shape`.
 
 mod hyprland;
-mod x11;
+pub mod x11;
 
 use anyhow::{Result, anyhow, bail};
 use image::RgbaImage;
@@ -132,6 +133,14 @@ pub trait Platform: Send + Sync {
     /// One shot of the composited screen in a global logical region; the
     /// fallback when a window can't be streamed. Buffer px.
     fn capture_region(&self, x: i32, y: i32, w: u32, h: u32) -> Result<RgbaImage>;
+
+    /// Let the user drag out a screen region. Returns it as `X,Y WxH` in
+    /// global logical px (what `set-region` takes), or None if cancelled.
+    fn select_region(&self) -> Result<Option<String>>;
+
+    /// Put `text` on the clipboard, marked sensitive so clipboard managers
+    /// don't keep it. The text never goes through argv or into an error.
+    fn copy_sensitive(&self, text: &str) -> Result<()>;
 }
 
 /// The backend for this session: X11 when there is an X display and no

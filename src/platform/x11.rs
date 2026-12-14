@@ -14,16 +14,19 @@ use image::RgbaImage;
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::cookie::{Cookie, VoidCookie};
 use x11rb::errors::{ConnectionError, ReplyError};
 use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
+use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, ImageFormat, ImageOrder, MapState,
-    WindowClass,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, GrabMode, GrabStatus, ImageFormat, ImageOrder, MapState, PropMode, Rectangle, SELECTION_NOTIFY_EVENT,
+    SelectionNotifyEvent, StackMode, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 use x11rb::x11_utils::TryParse;
 
 /// Minimum spacing between frame fetches (~15 fps), as on Wayland.
@@ -228,6 +231,269 @@ impl Platform for X11 {
         let (cw, ch) = ((x1 - x0) as u32, (y1 - y0) as u32);
         let img = reply(s.conn.get_image(ImageFormat::Z_PIXMAP, s.root, x0 as i16, y0 as i16, cw as u16, ch as u16, !0))?;
         bgrx_to_rgba(&img.data, cw, ch)
+    }
+
+    /// A built-in rubber band: press, drag, release. Any other button or
+    /// any key cancels, as does a drag smaller than SELECT_MIN px.
+    fn select_region(&self) -> Result<Option<String>> {
+        let s = Session::open()?;
+        let conn = &s.conn;
+        let id = || conn.generate_id().map_err(|_| anyhow!("X id allocation failed"));
+        // The standard cursor font's crosshair (glyph 34, mask 35).
+        let (font, cursor) = (id()?, id()?);
+        check(conn.open_font(font, b"cursor"))?;
+        check(conn.create_glyph_cursor(cursor, font, font, 34, 35, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF))?;
+        let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+        let grab = reply(conn.grab_pointer(
+            false,
+            s.root,
+            mask,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+            x11rb::NONE,
+            cursor,
+            x11rb::CURRENT_TIME,
+        ))?;
+        if grab.status != GrabStatus::SUCCESS {
+            bail!("couldn't grab the pointer (another program is holding it)");
+        }
+        // For "any key cancels"; without it the mouse still works.
+        let _ = reply(conn.grab_keyboard(false, s.root, x11rb::CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC));
+        // The outline: four thin override-redirect windows, so it shows
+        // with or without a compositing manager.
+        let mut edges = [0u32; 4];
+        for edge in &mut edges {
+            *edge = id()?;
+            let aux = CreateWindowAux::new().override_redirect(1).background_pixel(SELECT_COLOR);
+            check(conn.create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                *edge,
+                s.root,
+                -8,
+                -8,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &aux,
+            ))?;
+        }
+        let rect = |a: (i32, i32), b: (i32, i32)| (a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs());
+        let mut start: Option<(i32, i32)> = None;
+        let picked = loop {
+            use x11rb::protocol::Event as X;
+            conn.flush().map_err(connection)?;
+            match conn.wait_for_event().map_err(connection)? {
+                X::ButtonPress(e) if e.detail == 1 => start = Some((e.root_x as i32, e.root_y as i32)),
+                X::ButtonPress(_) | X::KeyPress(_) => break None,
+                X::MotionNotify(e) => {
+                    let Some(from) = start else { continue };
+                    let (x, y, w, h) = rect(from, (e.root_x as i32, e.root_y as i32));
+                    let t = SELECT_LINE;
+                    let sides = [(x, y, w, t), (x, y + h - t, w, t), (x, y, t, h), (x + w - t, y, t, h)];
+                    for (&edge, (ex, ey, ew, eh)) in edges.iter().zip(sides) {
+                        let aux = ConfigureWindowAux::new()
+                            .x(ex)
+                            .y(ey.max(y))
+                            .width(ew.max(1) as u32)
+                            .height(eh.max(1) as u32)
+                            .stack_mode(StackMode::ABOVE);
+                        conn.configure_window(edge, &aux).map_err(connection)?;
+                        conn.map_window(edge).map_err(connection)?;
+                    }
+                }
+                X::ButtonRelease(e) if e.detail == 1 => {
+                    let Some(from) = start else { continue };
+                    let (x, y, w, h) = rect(from, (e.root_x as i32, e.root_y as i32));
+                    break (w >= SELECT_MIN && h >= SELECT_MIN).then(|| format!("{x},{y} {w}x{h}"));
+                }
+                _ => {}
+            }
+        };
+        // Closing the connection releases the grabs and destroys the outline.
+        Ok(picked)
+    }
+
+    /// Owns the CLIPBOARD selection from a helper thread until another
+    /// program takes it (X has no clipboard without a live owner, so the
+    /// text also goes when the daemon quits). The KDE
+    /// `x-kde-passwordManagerHint = secret` target is the X11 convention
+    /// for "don't keep this".
+    fn copy_sensitive(&self, text: &str) -> Result<()> {
+        let (conn, screen) = x11rb::connect(None).map_err(|e| anyhow!("connecting to the X server: {e}"))?;
+        let root = conn.setup().roots[screen].root;
+        let atom = |name: &[u8]| reply(conn.intern_atom(false, name)).map(|r| r.atom);
+        let targets = ClipboardTargets {
+            clipboard: atom(b"CLIPBOARD")?,
+            targets: atom(b"TARGETS")?,
+            utf8: atom(b"UTF8_STRING")?,
+            text_plain: atom(b"text/plain;charset=utf-8")?,
+            secret_hint: atom(b"x-kde-passwordManagerHint")?,
+        };
+        if text.len() + 256 > conn.maximum_request_bytes() {
+            bail!("too much text for the X clipboard");
+        }
+        let window = conn.generate_id().map_err(|_| anyhow!("X id allocation failed"))?;
+        check(conn.create_window(
+            x11rb::COPY_DEPTH_FROM_PARENT,
+            window,
+            root,
+            -8,
+            -8,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            x11rb::COPY_FROM_PARENT,
+            &CreateWindowAux::new(),
+        ))?;
+        check(conn.set_selection_owner(window, targets.clipboard, x11rb::CURRENT_TIME))?;
+        if reply(conn.get_selection_owner(targets.clipboard))?.owner != window {
+            bail!("couldn't take the X clipboard");
+        }
+        let data = text.as_bytes().to_vec();
+        std::thread::Builder::new()
+            .name("translate-clipboard".into())
+            .spawn(move || serve_clipboard(&conn, &targets, &data))
+            .map_err(|e| anyhow!("clipboard thread: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Outline colour and thickness of the region selector, and the smallest
+/// drag that counts as a selection (px).
+const SELECT_COLOR: u32 = 0x00F2_4D4D;
+const SELECT_LINE: i32 = 2;
+const SELECT_MIN: i32 = 8;
+
+struct ClipboardTargets {
+    clipboard: Atom,
+    targets: Atom,
+    utf8: Atom,
+    text_plain: Atom,
+    secret_hint: Atom,
+}
+
+/// Answer paste requests for `data` until the selection is taken away.
+fn serve_clipboard(conn: &RustConnection, t: &ClipboardTargets, data: &[u8]) {
+    use x11rb::protocol::Event as X;
+    loop {
+        let request = match conn.wait_for_event() {
+            Ok(X::SelectionRequest(e)) => e,
+            Ok(X::SelectionClear(_)) | Err(_) => return,
+            Ok(_) => continue,
+        };
+        // Obsolete clients send no property: the target names it.
+        let property = if request.property == x11rb::NONE { request.target } else { request.property };
+        let written = if request.target == t.targets {
+            let list = [t.targets, t.utf8, t.text_plain, t.secret_hint];
+            conn.change_property32(PropMode::REPLACE, request.requestor, property, AtomEnum::ATOM, &list).is_ok()
+        } else if request.target == t.utf8 || request.target == t.text_plain {
+            conn.change_property8(PropMode::REPLACE, request.requestor, property, request.target, data).is_ok()
+        } else if request.target == t.secret_hint {
+            conn.change_property8(PropMode::REPLACE, request.requestor, property, request.target, b"secret").is_ok()
+        } else {
+            false
+        };
+        let notify = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: request.time,
+            requestor: request.requestor,
+            selection: request.selection,
+            target: request.target,
+            property: if written { property } else { x11rb::NONE },
+        };
+        let sent = conn.send_event(false, request.requestor, EventMask::NO_EVENT, notify);
+        if sent.is_err() || conn.flush().is_err() {
+            return;
+        }
+    }
+}
+
+/// The connection the overlay window's shape and stacking requests go out
+/// on: they are frequent (every render change), so it is kept open.
+static OVERLAY_CONN: Mutex<Option<RustConnection>> = Mutex::new(None);
+
+/// Send requests for the overlay window without waiting for replies (the
+/// UI thread calls this). A dead connection is dropped and reopened on the
+/// next call; failures are logged by kind only.
+fn overlay_request(what: &str, send: impl FnOnce(&RustConnection) -> Result<(), ConnectionError>) {
+    let mut slot = OVERLAY_CONN.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_none() {
+        match x11rb::connect(None) {
+            Ok((conn, _)) => *slot = Some(conn),
+            Err(e) => {
+                eprintln!("translate: x11: {what}: connecting to the X server: {e}");
+                return;
+            }
+        }
+    }
+    let Some(conn) = slot.as_ref() else { return };
+    let sent = send(conn).and_then(|()| conn.flush());
+    // Nobody reads this connection: drain errors of unchecked requests.
+    let drained = loop {
+        match conn.poll_for_event() {
+            Ok(Some(_)) => {}
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    if let Err(e) = sent.and(drained) {
+        eprintln!("translate: x11: {what}: X connection: {e}");
+        *slot = None;
+    }
+}
+
+/// Shape window `window` down to `visible` and make only `input` take
+/// pointer events; rects are (x, y, w, h) in window px. Empty `visible`
+/// = nothing of the window shows.
+pub fn set_shape(window: u32, visible: &[(i32, i32, i32, i32)], input: &[(i32, i32, i32, i32)]) {
+    let rects = |list: &[(i32, i32, i32, i32)]| -> Vec<Rectangle> {
+        list.iter()
+            .filter(|r| r.2 > 0 && r.3 > 0)
+            .map(|&(x, y, w, h)| Rectangle {
+                x: x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                y: y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                width: w.min(u16::MAX as i32) as u16,
+                height: h.min(u16::MAX as i32) as u16,
+            })
+            .collect()
+    };
+    let (visible, input) = (rects(visible), rects(input));
+    overlay_request("shape", |conn| {
+        for (kind, list) in [(shape::SK::BOUNDING, &visible), (shape::SK::INPUT, &input)] {
+            conn.shape_rectangles(shape::SO::SET, kind, ClipOrdering::UNSORTED, window, 0, 0, list)?;
+        }
+        Ok(())
+    });
+}
+
+/// Put `window` on top of the stack. An override-redirect window isn't
+/// restacked by the window manager, so a window raised later covers it.
+pub fn raise(window: u32) {
+    overlay_request("raise", |conn| {
+        conn.configure_window(window, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))?;
+        Ok(())
+    });
+}
+
+/// The pointer in screen px. One round trip on the overlay connection
+/// (the UI thread asks while a drag is in progress).
+pub fn pointer() -> Option<(i32, i32)> {
+    let mut slot = OVERLAY_CONN.lock().unwrap_or_else(PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = x11rb::connect(None).ok().map(|(conn, _)| conn);
+    }
+    let conn = slot.as_ref()?;
+    let root = conn.setup().roots.first()?.root;
+    match conn.query_pointer(root).ok().and_then(|cookie| cookie.reply().ok()) {
+        Some(p) => Some((p.root_x as i32, p.root_y as i32)),
+        None => {
+            *slot = None;
+            None
+        }
     }
 }
 

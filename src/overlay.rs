@@ -6,6 +6,11 @@
 // a region lands on another monitor the overlay opens a new surface there
 // and retires the old one once the new one is up.
 //
+// On X11 it is one override-redirect window instead (plain iced daemon):
+// no window manager involvement, never focused, moved anywhere. It is
+// opaque, so its shape is cut down to what is drawn (frame border, boxes,
+// subtitle), which works with or without a compositing manager.
+//
 // Pipeline (Active mode only): a per-region capture worker streams the
 // game window, gates on pixel stability and runs OCR on stable frames.
 // Recognized text goes to one long-lived MT thread through a latest-wins
@@ -57,7 +62,12 @@ const NAMESPACE: &str = "translate-overlay";
 /// Global logical rect: x, y, w, h.
 type Rect = (i32, i32, u32, u32);
 
-pub fn run() -> Result<(), iced_layershell::Error> {
+/// The overlay surface is an X11 window rather than a layer surface.
+fn on_x11() -> bool {
+    platform::get().name() == "x11"
+}
+
+pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load();
     dub::configure(&cfg.dub);
     autoregion::set_source_language(&cfg.ocr.language);
@@ -67,6 +77,15 @@ pub fn run() -> Result<(), iced_layershell::Error> {
     start_mt_thread();
     start_dub_thread();
     start_decide_janitor();
+    if on_x11() {
+        // No initial window: App opens its own.
+        iced::daemon(App::new, App::update, App::view)
+            .title(|_: &App, _| NAMESPACE.to_string())
+            .style(App::style)
+            .subscription(App::subscription)
+            .run()?;
+        return Ok(());
+    }
     daemon(App::new, App::namespace, App::update, App::view)
         .style(App::style)
         .subscription(App::subscription)
@@ -78,7 +97,8 @@ pub fn run() -> Result<(), iced_layershell::Error> {
             keyboard_interactivity: KeyboardInteractivity::None,
             ..Default::default()
         })
-        .run()
+        .run()?;
+    Ok(())
 }
 
 /// Live config. ArcSwap so readers are lock-free; `translate reload`
@@ -160,6 +180,10 @@ struct DragState {
     grab: Point,
     press_w: i32,
     press_h: i32,
+    /// X11: the pointer in screen px and the margins at the press. The
+    /// window moves asynchronously there, so window-local positions lag
+    /// behind it; the drag is measured against the screen instead.
+    press_screen: Option<((i32, i32), (i32, i32))>,
     /// Geometry changed at least once; the pipeline is paused until release.
     moved: bool,
 }
@@ -184,6 +208,10 @@ struct App {
     surface: Option<WindowId>,
     /// Previous surface, removed once `surface` has opened.
     retiring: Option<WindowId>,
+    /// X11: the X id of `surface` (None until it has opened) and the shape
+    /// last applied to it.
+    xid: Option<u32>,
+    x11_shape: Option<X11Shape>,
     /// Output `surface` is on; margins are relative to its origin.
     output: Option<Output>,
     outputs: Vec<Output>,
@@ -248,6 +276,10 @@ enum Message {
     GameFocus(bool),
     /// `auto` run `seq` finished: the region to translate (None = failed).
     AutoRegion(u64, Option<Rect>),
+    /// X11: the X id of window `WindowId`.
+    XWindow(WindowId, u64),
+    /// X11: time to put the overlay back on top of the stack.
+    Raise,
 }
 
 impl App {
@@ -266,6 +298,8 @@ impl App {
             },
             surface: None,
             retiring: None,
+            xid: None,
+            x11_shape: None,
             output: None,
             outputs: Vec::new(),
             opened_once: false,
@@ -320,23 +354,35 @@ impl App {
                 iced::time::every(Duration::from_millis(poll_ms as u64)).map(|_| Message::PollTick),
             );
         }
+        // Nothing keeps an override-redirect window above one that gets
+        // raised (a game taking focus), so it re-raises itself while shown.
+        if self.xid.is_some() && self.mode != OverlayMode::Hidden && !self.paused {
+            subs.push(iced::time::every(X11_RAISE_EVERY).map(|_| Message::Raise));
+        }
         Subscription::batch(subs)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
         self.relayout();
+        self.sync_x11_shape();
         task
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::StartDrag(kind) => {
+                let press_screen = if on_x11() {
+                    platform::x11::pointer().map(|p| (p, (self.margin_left, self.margin_top)))
+                } else {
+                    None
+                };
                 self.drag = Some(DragState {
                     kind,
                     grab: self.cursor,
                     press_w: self.width,
                     press_h: self.height,
+                    press_screen,
                     moved: false,
                 });
                 Task::none()
@@ -404,9 +450,26 @@ impl App {
                 }
             }
             Message::Outputs(outputs, then) => self.on_outputs(outputs, then),
+            Message::SurfaceOpened(id) if Some(id) == self.surface && on_x11() => {
+                iced::window::raw_id::<Message>(id).map(move |raw| Message::XWindow(id, raw))
+            }
+            Message::XWindow(id, raw) => {
+                if Some(id) == self.surface {
+                    // `update` applies the shape next.
+                    self.xid = Some(raw as u32);
+                    self.x11_shape = None;
+                }
+                Task::none()
+            }
+            Message::Raise => {
+                if let Some(xid) = self.xid {
+                    platform::x11::raise(xid);
+                }
+                Task::none()
+            }
             Message::SurfaceOpened(id) if Some(id) == self.surface => {
                 let retire = match self.retiring.take() {
-                    Some(old) => Task::done(Message::RemoveWindow(old)),
+                    Some(old) => close_surface(old),
                     None => Task::none(),
                 };
                 // OutputName can miss (monitor list out of step with the
@@ -867,7 +930,7 @@ impl App {
     }
 
     /// copy-jp / copy-en: the shown boxes in reading order, then the
-    /// subtitle, one per line, via `wl-copy --sensitive` on a helper thread.
+    /// subtitle, one per line, to the clipboard on a helper thread.
     /// The text goes through stdin only and is never logged.
     fn copy_shown(&self, source: bool, reply: ipc::Reply) {
         let mut lines: Vec<String> = Vec::new();
@@ -891,7 +954,7 @@ impl App {
         let body = lines.join("\n");
         let spawned = std::thread::Builder::new()
             .name("translate-copy".into())
-            .spawn(move || match wl_copy(&body) {
+            .spawn(move || match copy_sensitive(&body) {
                 Ok(()) => {
                     eprintln!("translate: copied {n} lines to the clipboard");
                     reply.ok("");
@@ -1153,7 +1216,9 @@ impl App {
                 // A layer surface dies with its output, and the compositor's
                 // close doesn't always reach us (iced_layershell drops it
                 // when the output goes first): notice the monitor is gone.
-                let gone = self.surface.is_some()
+                // (An X11 window isn't tied to a monitor.)
+                let gone = !on_x11()
+                    && self.surface.is_some()
                     && self
                         .output
                         .as_ref()
@@ -1163,7 +1228,7 @@ impl App {
                     eprintln!("translate: overlay's output disconnected; reopening");
                     // Normally already destroyed (then a no-op); if the
                     // monitor only blinked, don't leave it orphaned.
-                    tasks.push(Task::done(Message::RemoveWindow(old)));
+                    tasks.push(close_surface(old));
                     self.drop_surface();
                 }
                 // Also covers "no outputs earlier, one now".
@@ -1178,6 +1243,7 @@ impl App {
     /// Forget a surface the compositor already destroyed.
     fn drop_surface(&mut self) {
         self.surface = None;
+        self.xid = None;
         self.drag = None;
         if self.mode == OverlayMode::Active {
             stop_worker(self.seed());
@@ -1284,19 +1350,43 @@ impl App {
         self.height = g.3 as i32;
         let same_output = target.as_ref().map(|o| &o.name) == self.output.as_ref().map(|o| &o.name);
         match self.surface {
-            Some(id) if same_output => Task::batch([
-                Task::done(Message::SizeChange {
-                    id,
-                    size: (g.2, g.3),
-                }),
-                Task::done(Message::MarginChange {
-                    id,
-                    margin: (self.margin_top, 0, 0, self.margin_left),
-                }),
-                self.input_region(),
-            ]),
+            // One X11 window goes anywhere; margins are from `target` now.
+            Some(id) if on_x11() => {
+                self.output = target;
+                self.move_resize(id, true, true)
+            }
+            Some(id) if same_output => self.move_resize(id, true, true),
             _ => self.open_surface(target),
         }
+    }
+
+    /// Apply the current size and/or position to surface `id`.
+    fn move_resize(&self, id: WindowId, size: bool, position: bool) -> Task<Message> {
+        let mut tasks: Vec<Task<Message>> = Vec::new();
+        if on_x11() {
+            let (gx, gy, gw, gh) = self.global_rect();
+            if size {
+                tasks.push(iced::window::resize(id, iced::Size::new(gw as f32, gh as f32)));
+            }
+            if position {
+                tasks.push(iced::window::move_to(id, Point::new(gx as f32, gy as f32)));
+            }
+            return Task::batch(tasks);
+        }
+        if size {
+            tasks.push(Task::done(Message::SizeChange {
+                id,
+                size: (self.width as u32, self.height as u32),
+            }));
+            tasks.push(self.input_region());
+        }
+        if position {
+            tasks.push(Task::done(Message::MarginChange {
+                id,
+                margin: (self.margin_top, 0, 0, self.margin_left),
+            }));
+        }
+        Task::batch(tasks)
     }
 
     /// Open our layer surface on `output` with the current geometry. Any
@@ -1306,10 +1396,13 @@ impl App {
         // Its release would go to the old surface and be filtered out.
         self.drag = None;
         self.opened_once = true;
+        if on_x11() {
+            return self.open_x11_window(output);
+        }
         let mut tasks = Vec::new();
         if let Some(old) = self.surface.take() {
             if let Some(stale) = self.retiring.replace(old) {
-                tasks.push(Task::done(Message::RemoveWindow(stale)));
+                tasks.push(close_surface(stale));
             }
             tasks.push(Task::done(Message::SetInputRegion {
                 id: old,
@@ -1342,7 +1435,67 @@ impl App {
         Task::batch(tasks)
     }
 
+    /// X11: an override-redirect window at the overlay's global rect. The
+    /// window manager never sees it, so it has no decorations, takes no
+    /// focus and stays where it is put, on every desktop.
+    fn open_x11_window(&mut self, output: Option<Output>) -> Task<Message> {
+        let mut tasks = Vec::new();
+        if let Some(old) = self.surface.take() {
+            tasks.push(close_surface(old));
+        }
+        self.output = output;
+        let (gx, gy, gw, gh) = self.global_rect();
+        eprintln!("translate: overlay window {gw}x{gh} at ({gx},{gy})");
+        let (id, open) = iced::window::open(iced::window::Settings {
+            size: iced::Size::new(gw as f32, gh as f32),
+            position: iced::window::Position::Specific(Point::new(gx as f32, gy as f32)),
+            decorations: false,
+            // Opaque on purpose: the shape (sync_x11_shape) is what keeps
+            // the game visible, compositing manager or not.
+            transparent: false,
+            level: iced::window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: NAMESPACE.to_string(),
+                override_redirect: true,
+            },
+            ..Default::default()
+        });
+        self.surface = Some(id);
+        self.xid = None;
+        self.x11_shape = None;
+        tasks.push(open.discard());
+        Task::batch(tasks)
+    }
+
+    /// X11: cut the window down to what is drawn and make only the frame
+    /// take clicks. Runs after every update; a no-op unless it changed.
+    fn sync_x11_shape(&mut self) {
+        let Some(xid) = self.xid else { return };
+        let shape = self.wanted_x11_shape();
+        if self.x11_shape.as_ref() == Some(&shape) {
+            return;
+        }
+        platform::x11::set_shape(xid, &shape.visible, &shape.input);
+        platform::x11::raise(xid);
+        self.x11_shape = Some(shape);
+    }
+
+    fn wanted_x11_shape(&self) -> X11Shape {
+        if self.mode == OverlayMode::Hidden || self.paused {
+            return X11Shape::default(); // nothing drawn, click-through everywhere
+        }
+        let boxes = self.mode == OverlayMode::Active && !self.peek;
+        let placed = self.boxes.iter().filter_map(|b| b.placed);
+        let subtitle = self.subtitle.as_ref().and_then(|s| s.placed);
+        let drawn = placed.chain(subtitle).filter(|_| boxes).map(|p| (p.left, p.top, p.width, p.shown_height));
+        x11_shape(self.width, self.height, cfg().overlay.border_width, drawn)
+    }
+
     fn input_region(&self) -> Task<Message> {
+        if on_x11() {
+            return Task::none(); // part of the window shape (sync_x11_shape)
+        }
         // Paused is drawn like Hidden: click-through everywhere.
         let mode = if self.paused { OverlayMode::Hidden } else { self.mode };
         match self.surface {
@@ -1422,8 +1575,6 @@ impl App {
         // On the other axes the origin stays put and the edge tracks the
         // cursor from the press-time size. (Re-basing on the last cursor
         // each step double-counts the surface move: the frame trails.)
-        let dx = (self.cursor.x - drag.grab.x).round() as i32;
-        let dy = (self.cursor.y - drag.grab.y).round() as i32;
         let (moves_l, moves_r, moves_t, moves_b) = drag.kind.moving_edges();
 
         let mut left = self.margin_left;
@@ -1431,21 +1582,46 @@ impl App {
         let mut right = self.margin_left + self.width;
         let mut bottom = self.margin_top + self.height;
 
-        if moves_l {
-            left += dx;
+        if on_x11() {
+            // Absolute: each moving edge is its press-time position plus
+            // how far the pointer has travelled on screen since.
+            let (Some(((px, py), (press_left, press_top))), Some((cx, cy))) =
+                (drag.press_screen, platform::x11::pointer())
+            else {
+                return Task::none();
+            };
+            let (dx, dy) = (cx - px, cy - py);
+            if moves_l {
+                left = press_left + dx;
+            }
             if moves_r {
-                right += dx;
+                right = press_left + drag.press_w + dx;
             }
-        } else if moves_r {
-            right = left + drag.press_w + dx;
-        }
-        if moves_t {
-            top += dy;
+            if moves_t {
+                top = press_top + dy;
+            }
             if moves_b {
-                bottom += dy;
+                bottom = press_top + drag.press_h + dy;
             }
-        } else if moves_b {
-            bottom = top + drag.press_h + dy;
+        } else {
+            let dx = (self.cursor.x - drag.grab.x).round() as i32;
+            let dy = (self.cursor.y - drag.grab.y).round() as i32;
+            if moves_l {
+                left += dx;
+                if moves_r {
+                    right += dx;
+                }
+            } else if moves_r {
+                right = left + drag.press_w + dx;
+            }
+            if moves_t {
+                top += dy;
+                if moves_b {
+                    bottom += dy;
+                }
+            } else if moves_b {
+                bottom = top + drag.press_h + dy;
+            }
         }
 
         if right - left < MIN_W {
@@ -1490,21 +1666,7 @@ impl App {
             }
         }
 
-        let mut tasks: Vec<Task<Message>> = Vec::new();
-        if size_changed {
-            tasks.push(Task::done(Message::SizeChange {
-                id,
-                size: (new_w as u32, new_h as u32),
-            }));
-            tasks.push(self.input_region());
-        }
-        if margin_changed {
-            tasks.push(Task::done(Message::MarginChange {
-                id,
-                margin: (top, 0, 0, left),
-            }));
-        }
-        Task::batch(tasks)
+        self.move_resize(id, size_changed, margin_changed)
     }
 
     fn view(&self, id: WindowId) -> Element<'_, Message> {
@@ -1570,10 +1732,17 @@ impl App {
         let c = cfg();
         let edge = Length::Fixed(c.overlay.resize_edge as f32);
         let fill = Length::Fill;
+        // X11: only the border takes clicks (the window is shaped down to
+        // it), so the middle isn't there to grab: the top edge moves.
+        let (top_kind, top_cursor) = if on_x11() {
+            (DragKind::Move, Interaction::Grab)
+        } else {
+            (DragKind::ResizeN, Interaction::ResizingVertically)
+        };
         let layout = column![
             row![
                 zone(edge, fill, DragKind::ResizeNW, Interaction::ResizingDiagonallyDown),
-                zone(fill, fill, DragKind::ResizeN, Interaction::ResizingVertically),
+                zone(fill, fill, top_kind, top_cursor),
                 zone(edge, fill, DragKind::ResizeNE, Interaction::ResizingDiagonallyUp),
             ]
             .height(edge),
@@ -1713,6 +1882,8 @@ struct Placed {
     width: f32,
     /// None: as tall as the text needs.
     height: Option<f32>,
+    /// Height it takes on screen (for a None `height`: the fitted text).
+    shown_height: f32,
     size: f32,
 }
 
@@ -1899,12 +2070,13 @@ fn place_boxes(
             let range = size_range(r, b.glyph);
             if b.shrink {
                 let fit = fit_text(cache, &b.text, width - inset, room, range);
-                return Placed { left, top, width, height: None, size: fit.size };
+                let shown_height = fit.height.ceil() + 2.0 * r.padding as f32;
+                return Placed { left, top, width, height: None, shown_height, size: fit.size };
             }
             let floor = shrink_floor(r, b.glyph, range);
             let fit = fit_text(cache, &b.text, width - inset, room, (floor, range.1));
             if fit.height <= room + 0.5 {
-                return Placed { left, top, width, height: Some(height), size: fit.size };
+                return Placed { left, top, width, height: Some(height), shown_height: height, size: fit.size };
             }
             // Where the free space around the box can't take the English
             // even at `floor`, shrink it further (down to the minimum).
@@ -1916,7 +2088,7 @@ fn place_boxes(
                 fit
             };
             let (top, height) = grow(&rects, i, fit.height.ceil() + inset, view_h);
-            Placed { left, top, width, height: Some(height), size: fit.size }
+            Placed { left, top, width, height: Some(height), shown_height: height, size: fit.size }
         })
         .collect()
 }
@@ -1950,6 +2122,7 @@ fn place_label(
         top: (top + height / 2.0 - h / 2.0).max(0.0),
         width: w,
         height: Some(h),
+        shown_height: h,
         size: fit.size,
     })
 }
@@ -2009,6 +2182,7 @@ fn place_subtitle(
         top: (view_h - height - margin).max(0.0),
         width,
         height: Some(height),
+        shown_height: height,
         size: fit.size,
     }
 }
@@ -2022,6 +2196,46 @@ fn empty_view() -> Element<'static, Message> {
             ..Default::default()
         })
         .into()
+}
+
+/// How often a shown X11 overlay puts itself back on top.
+const X11_RAISE_EVERY: Duration = Duration::from_secs(1);
+
+/// X11 window shape, as rects (x, y, w, h) in window px.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct X11Shape {
+    /// What is drawn: everything else of the window doesn't exist.
+    visible: Vec<(i32, i32, i32, i32)>,
+    /// What takes pointer input; the rest is click-through.
+    input: Vec<(i32, i32, i32, i32)>,
+}
+
+/// Shape of a shown `w`x`h` X11 overlay: the frame's `border` ring plus
+/// each drawn box (left, top, width, height), clipped to the window. The
+/// ring is also the only part that takes clicks (move/resize); boxes let
+/// them through to the game.
+fn x11_shape(w: i32, h: i32, border: f32, drawn: impl Iterator<Item = (f32, f32, f32, f32)>) -> X11Shape {
+    let border = (border.ceil() as i32).clamp(1, (w.min(h) / 2).max(1));
+    let ring = [
+        (0, 0, w, border),
+        (0, h - border, w, border),
+        (0, border, border, h - 2 * border),
+        (w - border, border, border, h - 2 * border),
+    ];
+    let mut shape = X11Shape { visible: ring.to_vec(), input: ring.to_vec() };
+    for (left, top, width, height) in drawn {
+        let (x0, y0) = ((left.floor() as i32).max(0), (top.floor() as i32).max(0));
+        let (x1, y1) = (((left + width).ceil() as i32).min(w), ((top + height).ceil() as i32).min(h));
+        if x1 > x0 && y1 > y0 {
+            shape.visible.push((x0, y0, x1 - x0, y1 - y0));
+        }
+    }
+    shape
+}
+
+/// Destroy surface `id` (ours to close: a retired or orphaned one).
+fn close_surface(id: WindowId) -> Task<Message> {
+    if on_x11() { iced::window::close(id) } else { Task::done(Message::RemoveWindow(id)) }
 }
 
 fn input_region_msg(id: WindowId, mode: OverlayMode, w: i32, h: i32) -> Message {
@@ -3860,30 +4074,10 @@ fn detect_region(seq: u64) -> Option<Rect> {
 // Clipboard
 // ---------------------------------------------------------------------------
 
-/// Copy `body` with `wl-copy --sensitive` (clipboard managers are asked
-/// not to keep it). Text goes through stdin, never argv; errors never
-/// include it. Blocking: helper threads only.
-fn wl_copy(body: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("wl-copy")
-        .arg("--sensitive")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "wl-copy not found (install wl-clipboard)".to_string(),
-            _ => format!("wl-copy: {e}"),
-        })?;
-    let written = child.stdin.take().map(|mut stdin| stdin.write_all(body.as_bytes()));
-    // wl-copy reads all of stdin, forks a clipboard server and exits.
-    let status = child.wait().map_err(|e| format!("wl-copy: {e}"))?;
-    match written {
-        Some(Err(e)) => Err(format!("writing to wl-copy: {e}")),
-        _ if !status.success() => Err(format!("wl-copy exited {status}")),
-        _ => Ok(()),
-    }
+/// Copy `body`, marked sensitive (clipboard managers are asked not to
+/// keep it). Errors never include the text. Blocking: helper threads only.
+fn copy_sensitive(body: &str) -> Result<(), String> {
+    platform::get().copy_sensitive(body).map_err(|e| format!("{e:#}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -5454,5 +5648,36 @@ fn query_outputs() -> Option<Vec<Output>> {
             eprintln!("translate: monitor lookup failed: {e:#}");
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_shape_is_the_frame_ring_plus_clipped_boxes() {
+        let covers = |rects: &[(i32, i32, i32, i32)], x: i32, y: i32| {
+            rects.iter().any(|&(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh)
+        };
+        let boxes = [(10.4, 20.0, 100.2, 30.0), (150.0, 80.0, 100.0, 50.0), (-20.0, -5.0, 10.0, 3.0)];
+        let shape = x11_shape(200, 100, 3.0, boxes.into_iter());
+        // The ring is 3 px all the way round and is all that takes input.
+        for (x, y) in [(0, 0), (199, 0), (0, 99), (199, 99), (100, 2), (100, 97), (2, 50), (197, 50)] {
+            assert!(covers(&shape.visible, x, y) && covers(&shape.input, x, y), "ring at {x},{y}");
+        }
+        assert!(!covers(&shape.input, 100, 3) && !covers(&shape.input, 3, 50));
+        assert_eq!(shape.input.len(), 4);
+        assert_eq!(shape.input.iter().map(|r| r.2 * r.3).sum::<i32>(), 200 * 100 - 194 * 94);
+        // Boxes show (grown to whole px) but let clicks through.
+        assert!(covers(&shape.visible, 10, 20) && covers(&shape.visible, 110, 49));
+        assert!(!covers(&shape.visible, 111, 30) && !covers(&shape.input, 50, 30));
+        // Clipped to the window; one wholly outside is dropped.
+        assert!(shape.visible.contains(&(150, 80, 50, 20)));
+        assert_eq!(shape.visible.len(), 4 + 2);
+        assert!(shape.visible.iter().all(|r| r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= 200 && r.1 + r.3 <= 100));
+        // A window smaller than two borders still gets a sane ring.
+        let tiny = x11_shape(4, 4, 3.0, std::iter::empty());
+        assert!(tiny.visible.iter().all(|r| r.2 >= 0 && r.3 >= 0 && r.0 + r.2 <= 4 && r.1 + r.3 <= 4));
     }
 }

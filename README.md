@@ -4,7 +4,8 @@ Wayland-native Japanese game text overlay. Drag-select any region of a
 running game, OCR runs locally, a local LLM translates it, English
 appears in-place over the source text.
 
-Built for Hyprland / wlroots compositors. All inference is on-device —
+Built for Hyprland / wlroots compositors; X11 sessions (any window
+manager) are supported too. All inference is on-device —
 no network at runtime, except optional voice dubbing (ElevenLabs), which
 is off in every session until you switch it on.
 
@@ -30,7 +31,9 @@ is off in every session until you switch it on.
   capture additionally needs `ext-image-copy-capture-v1` +
   `ext-foreign-toplevel-list-v1` (Hyprland 0.5x+); otherwise it falls
   back to polling the composited output.
-- `slurp` (for `translate select`)
+- *or* an X11 session, any window manager (see [X11](#x11)).
+- On Wayland: `slurp` (for `translate select`) and `wl-clipboard` (for
+  `copy-jp` / `copy-en`). X11 needs neither.
 - An SNI tray host — waybar `tray`, ironbar, hyprpanel — *optional*
 - For GPU inference: NVIDIA driver + CUDA toolkit (`nvcc` on PATH)
 - For Rust build: stable `cargo` (1.85+ for edition 2024)
@@ -114,18 +117,38 @@ translate select   # drag-select a region over your game
 
 Translations replace the JP text in-place.
 
+## X11
+
+Started in a session with `DISPLAY` set and no `WAYLAND_DISPLAY`, the
+daemon uses its X11 backend. No compositing manager is needed and none
+gets in the way: the overlay is an override-redirect window cut (SHAPE
+extension) to exactly what it draws, so the game shows everywhere else.
+
+- Windows, focus and monitors come from EWMH and RandR, so any window
+  manager works (and none at all, too).
+- The game window is captured by itself (Composite), so the overlay and
+  other windows on top of it never end up in the OCR input.
+- `translate select` has a built-in rubber band (drag; right click or any
+  key cancels). The clipboard is served by the daemon itself and goes
+  away when it quits.
+- Only the frame's border takes clicks: drag the top edge to move it,
+  the other edges and the corners to resize. Translation boxes are
+  click-through, and opaque (the box colour's alpha is ignored).
+- Bind the commands (`translate select`, `toggle`, ...) in your window
+  manager or hotkey daemon.
+
 ## Commands
 
 ```
 translate                # start the daemon (re-registers the tray if running)
-translate select         # slurp a region, OCR + translate it
+translate select         # drag-select a region, OCR + translate it
 translate auto           # find the focused game's dialogue box by itself
 translate toggle         # show / hide overlay
 translate capture        # force a fresh capture + translate
 translate clear          # clear translations
 translate peek [on|off]  # hide the English to see the original (hold bind)
 translate copy-jp        # copy the shown Japanese / English to the
-translate copy-en        #   clipboard (wl-copy --sensitive)
+translate copy-en        #   clipboard (marked sensitive)
 translate status --json  # one JSON line, also a waybar custom module
 translate dub [off|manual|auto|toggle]  # voice dubbing for this session (off by default)
 translate read           # speak the current line once (dub manual/auto)
