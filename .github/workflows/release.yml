@@ -28,8 +28,9 @@ env:
 jobs:
   cpu:
     name: cpu
-    # The oldest runner image, for the oldest glibc (2.35).
-    runs-on: ubuntu-22.04
+    # Ubuntu 24.04 (glibc 2.39) is the oldest that works: the prebuilt
+    # ONNX Runtime that gets linked in needs glibc 2.38.
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
@@ -62,12 +63,12 @@ jobs:
   cuda:
     name: cuda-fa2
     if: github.event_name == 'push' || inputs.cuda
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 300
     env:
-      # Same CUDA release the kernels are developed against; the image's
-      # Ubuntu 22.04 keeps the binary's glibc requirement at 2.35.
-      CUDA_IMAGE: nvidia/cuda:13.3.1-devel-ubuntu22.04
+      # The CUDA release this is developed and tested against, on the
+      # same Ubuntu as the CPU build (glibc 2.39).
+      CUDA_IMAGE: nvidia/cuda:13.3.1-devel-ubuntu24.04
     steps:
       - name: Free disk space
         run: |

@@ -44,7 +44,7 @@ CUDA provider loads it); without it OCR runs on the CPU.
 ## Install from a release
 
 Release tarballs are built for x86-64 CPUs with AVX2 (Haswell / Zen and
-newer) and glibc 2.35+:
+newer) and glibc 2.39+ (Ubuntu 24.04, Fedora 40, current Arch):
 
 | Tarball | For | Needs at run time |
 |---|---|---|
