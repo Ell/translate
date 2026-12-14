@@ -38,7 +38,8 @@ if [[ "$VARIANT" != cpu ]]; then
     else
         export CUDA_COMPUTE_CAP="${CUDA_COMPUTE_CAP:-75}"
     fi
-    # One nvcc can take ~3 GB of RAM; see install.sh.
+    # nvcc processes at once. Most take ~3 GB of RAM, the largest
+    # FlashAttention kernels 5-7 GB; see install.sh.
     export CUDAFORGE_THREADS="${CUDAFORGE_THREADS:-3}"
 fi
 

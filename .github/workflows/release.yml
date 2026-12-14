@@ -1,22 +1,18 @@
 name: Release
 
-# Builds the release tarballs. On a `v*` tag they are attached to a draft
-# GitHub release; run by hand ("Run workflow") they are only kept as
-# workflow artifacts, to try the build without releasing anything.
+# Builds the CPU release tarball. On a `v*` tag it is attached to a draft
+# GitHub release; run by hand ("Run workflow") it is only kept as a
+# workflow artifact, to try the build without releasing anything.
 #
-# The CUDA build compiles a few hundred GPU kernels: over an hour on a
-# hosted runner when nothing is cached. The kernels are cached per
-# Cargo.lock, so later releases with the same dependencies take minutes.
+# The CUDA tarball is not built here: compiling its GPU kernels needs more
+# memory and time than a hosted runner has. packaging/release-cuda.sh
+# builds it on a developer machine, in a container with the same Ubuntu as
+# this job, and adds it to the draft this workflow creates.
 
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-    inputs:
-      cuda:
-        description: "Also build the CUDA variant (slow when not cached)"
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -60,66 +56,10 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
-  cuda:
-    name: cuda-fa2
-    if: github.event_name == 'push' || inputs.cuda
-    runs-on: ubuntu-24.04
-    timeout-minutes: 300
-    env:
-      # The CUDA release this is developed and tested against, on the
-      # same Ubuntu as the CPU build (glibc 2.39).
-      CUDA_IMAGE: nvidia/cuda:13.3.1-devel-ubuntu24.04
-    steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h /
-      - uses: actions/checkout@v7
-      - name: Cache cargo downloads and the build
-        uses: actions/cache@v6
-        with:
-          path: |
-            .ci-cargo/registry
-            .ci-cargo/git
-            target/dist-cuda-fa2
-          key: cuda-fa2-${{ env.CUDA_IMAGE }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            cuda-fa2-${{ env.CUDA_IMAGE }}-
-      - name: Build tarball (in the CUDA image)
-        run: |
-          docker run --rm \
-            -v "$PWD":/src -w /src \
-            -e CARGO_HOME=/src/.ci-cargo \
-            -e RUSTUP_HOME=/opt/rustup \
-            -e CARGO_INCREMENTAL=0 \
-            -e CUDAFORGE_THREADS=3 \
-            -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
-            "$CUDA_IMAGE" bash -euo pipefail -c '
-              export DEBIAN_FRONTEND=noninteractive
-              apt-get update
-              apt-get install -y --no-install-recommends \
-                build-essential cmake pkg-config git curl ca-certificates \
-                libxkbcommon-dev libwayland-dev
-              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
-                | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
-              export PATH="/src/.ci-cargo/bin:$PATH"
-              git config --global --add safe.directory /src
-              nvcc --version | tail -2
-              packaging/dist.sh cuda-fa2
-              chown -R "$HOST_UID:$HOST_GID" /src/dist /src/target /src/.ci-cargo
-            '
-      - uses: actions/upload-artifact@v7
-        with:
-          name: translate-cuda-fa2
-          path: |
-            dist/*.tar.gz
-            dist/*.sha256
-          if-no-files-found: error
-
   publish:
     name: draft release
     if: github.event_name == 'push'
-    needs: [cpu, cuda]
+    needs: cpu
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8

@@ -59,7 +59,7 @@ cd translate-*-x86_64-linux
 
 Other GPUs, other CUDA versions, or a build tuned to your CPU: build from
 source, below. `packaging/dist.sh cpu|cuda|cuda-fa2` makes the same
-tarballs locally.
+tarballs locally; see [Releasing](#releasing).
 
 ## Build & install
 
@@ -531,6 +531,27 @@ window titles/ids. The one exception to "nothing leaves the machine" is
 opt-in dubbing (above); the one exception to "nothing is stored" is a
 dubbing cast file (character names → voices), written only while
 dubbing is on.
+
+## Releasing
+
+A release has two tarballs, built in two places:
+
+1. Set the version in `Cargo.toml`, commit, and push a `v<version>` tag.
+   The Release workflow on GitHub builds the CPU tarball and creates a
+   **draft** release with it.
+2. With that tag checked out, run `packaging/release-cuda.sh v<version>`.
+   It builds the CUDA tarball in a container (Docker; no CUDA toolkit
+   needed on the host) and adds it to the draft.
+3. Check the draft and publish it.
+
+The CUDA tarball is built locally because its GPU kernels need more
+memory and time than GitHub's hosted runners have. The container is the
+same Ubuntu 24.04 the CPU tarball is built on, so both need the same
+glibc. The first build takes about 80 minutes; the compiled kernels are
+kept in `~/.cache/translate-release` and reused until mistral.rs, the CUDA
+image or the targeted GPU generation changes, so later builds take 13
+minutes at most. `packaging/release-cuda.sh --no-upload` builds the
+working tree without touching GitHub.
 
 ## License
 
