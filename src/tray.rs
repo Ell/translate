@@ -16,6 +16,7 @@ struct TrayState {
     mode: OverlayMode,
     current_profile: Option<String>,
     peek: bool,
+    select: bool,
     /// The session's dub mode (never persisted; starts Off).
     dub: DubMode,
 }
@@ -94,6 +95,17 @@ impl ksni::Tray for TrayState {
                 checked: self.peek,
                 enabled: matches!(self.mode, OverlayMode::Active),
                 activate: Box::new(|_| send(IpcCommand::Peek(None))),
+                ..Default::default()
+            }
+            .into(),
+            CheckmarkItem {
+                label: match shortcuts::hint_for(&keys, &["select-text"]) {
+                    Some(h) => format!("Select text ({h})"),
+                    None => "Select text (drag to copy)".into(),
+                },
+                checked: self.select,
+                enabled: matches!(self.mode, OverlayMode::Active),
+                activate: Box::new(|_| send(IpcCommand::SelectText(None))),
                 ..Default::default()
             }
             .into(),
@@ -329,6 +341,7 @@ fn spawn_tray(mode: OverlayMode, profile: Option<String>, peek: bool) -> Option<
         mode,
         current_profile: profile,
         peek,
+        select: false,
         dub: dub::mode(),
     })
     .spawn()
@@ -358,6 +371,10 @@ pub fn set_profile(name: Option<String>) {
 
 pub fn set_peek(on: bool) {
     update_tray(move |t| t.peek = on);
+}
+
+pub fn set_select(on: bool) {
+    update_tray(move |t| t.select = on);
 }
 
 pub fn set_dub(mode: DubMode) {

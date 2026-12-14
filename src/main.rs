@@ -20,6 +20,7 @@ mod overlay;
 mod platform;
 mod settings;
 mod shortcuts;
+mod textsel;
 mod translate;
 mod translate_llm;
 mod tray;
@@ -57,6 +58,11 @@ Daemon commands (* = starts the daemon if it isn't running):
                           pipeline keeps running; no argument toggles. For a
                           hold key: bind press to `peek on`, release to
                           `peek off`
+  select-text [on|off]    make the shown text selectable: drag across it to
+                          copy that part (double-click: the word,
+                          triple-click: the whole box). While it is on the
+                          boxes take clicks instead of the game; no
+                          argument toggles
   translation [on|off]    off = OCR only: show the text as read, untranslated,
                           and unload the translation model; no argument
                           toggles. Lasts until the config is next loaded
@@ -703,7 +709,7 @@ fn run(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 ipc::Sent::NotRunning => {
                     eprintln!("translate: daemon not running");
                     // Already in the requested state: not an error.
-                    let already = matches!(args[0].as_str(), "quit" | "hide" | "clear" | "forget" | "peek")
+                    let already = matches!(args[0].as_str(), "quit" | "hide" | "clear" | "forget" | "peek" | "select-text")
                         || cmd == "dub off";
                     if !already {
                         return Ok(ExitCode::FAILURE);

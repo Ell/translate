@@ -35,7 +35,7 @@
 
 use crate::dub::{self, DubMode};
 use crate::platform::{self, Output};
-use crate::{audio, autoregion, cast, config, decide, identity, ipc, ocr, translate, tray};
+use crate::{audio, autoregion, cast, config, decide, identity, ipc, ocr, textsel, translate, tray};
 use arc_swap::ArcSwap;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use iced::event::Status;
@@ -188,6 +188,30 @@ struct DragState {
     moved: bool,
 }
 
+/// The text a selection is in: a screen box (by index) or the subtitle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelTarget {
+    Box(usize),
+    Subtitle,
+}
+
+/// A stretch of shown text picked with the pointer (`select-text`).
+#[derive(Debug, Clone, Copy)]
+struct Selection {
+    target: SelTarget,
+    /// Hash of the text it was made in: gone once that text changes.
+    text_hash: u64,
+    /// Where the press was and where the pointer is now.
+    anchor: textsel::Pos,
+    head: textsel::Pos,
+    /// The button is still down.
+    dragging: bool,
+}
+
+/// Presses this close together, in time and px, are one multi-click.
+const MULTI_CLICK: Duration = Duration::from_millis(400);
+const MULTI_CLICK_SLOP: f32 = 4.0;
+
 /// What to do with a fresh monitor list (see `lookup_outputs`).
 #[derive(Debug, Clone, Copy)]
 enum AfterOutputs {
@@ -239,6 +263,15 @@ struct App {
     fit_cache: HashMap<FitKey, Fit>,
     /// Translations hidden (source visible) while the pipeline keeps running.
     peek: bool,
+    /// `select-text`: the boxes take the pointer, to select text in them.
+    select: bool,
+    selection: Option<Selection>,
+    /// The last press on a box: when, where, on what, and its click count.
+    last_press: Option<(Instant, Point, SelTarget, u8)>,
+    /// Wayland: the box rects last put in the input region, and whether
+    /// one was sent during the update in progress (see `update`).
+    input_boxes: std::cell::RefCell<Vec<(i32, i32, i32, i32)>>,
+    region_sent: std::cell::Cell<bool>,
     /// follow_focus: the captured window lost focus. Drawn like Hidden with
     /// the worker stopped; focusing it again resumes.
     paused: bool,
@@ -259,6 +292,10 @@ enum Message {
     /// Unhandled pointer/window event from one of our surfaces.
     IcedEvent(WindowId, Event),
     StartDrag(DragKind),
+    /// `select-text`: the pointer moved over this box (position inside
+    /// it), or was pressed on it.
+    SelectMove(SelTarget, Point),
+    SelectPress(SelTarget),
     Ipc(ipc::Request),
     Translated(RenderUpdate),
     Hide(Hide),
@@ -322,6 +359,11 @@ impl App {
             laid_out_for: None,
             fit_cache: HashMap::new(),
             peek: false,
+            select: false,
+            selection: None,
+            last_press: None,
+            input_boxes: std::cell::RefCell::new(Vec::new()),
+            region_sent: std::cell::Cell::new(false),
             paused: false,
             audio_want: None,
             shown_text: None,
@@ -369,13 +411,26 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.handle(message);
+        let mut task = self.handle(message);
         self.relayout();
+        self.prune_selection();
         self.sync_x11_shape();
+        // Wayland: boxes are part of the input region while their text is
+        // selectable, so it follows the layout. Never the case with
+        // `select-text` off, where the region is set as it always was.
+        let sent = self.region_sent.take();
+        if !on_x11() && self.selectable_rects() != *self.input_boxes.borrow() {
+            let region = self.input_region();
+            self.region_sent.set(false);
+            // After a region `handle` sent in this update, which was made
+            // from the boxes as they were before the layout.
+            task = if sent { task.chain(region) } else { Task::batch([task, region]) };
+        }
         let drawn = self.mode == OverlayMode::Active
             && !(self.paused || self.peek || self.blank)
             && (self.subtitle.is_some() || self.boxes.iter().any(|b| b.placed.is_some()));
         BOXES_DRAWN.store(drawn, Ordering::Release);
+        SELECTING.store(drawn && self.select, Ordering::Release);
         task
     }
 
@@ -395,6 +450,23 @@ impl App {
                     press_screen,
                     moved: false,
                 });
+                Task::none()
+            }
+            Message::SelectMove(target, at) => {
+                // The box reports the pointer itself, ahead of its press:
+                // window events (`IcedEvent`) arrive after widget messages,
+                // so `cursor` could still be where the pointer was before.
+                let placed = match target {
+                    SelTarget::Box(i) => self.boxes.get(i).and_then(|b| b.placed),
+                    SelTarget::Subtitle => self.subtitle.as_ref().and_then(|s| s.placed),
+                };
+                if let Some(p) = placed {
+                    self.cursor = Point::new(p.left + at.x, p.top + at.y);
+                }
+                Task::none()
+            }
+            Message::SelectPress(target) => {
+                self.on_select_press(target);
                 Task::none()
             }
             // Only the live surface; a retiring one is about to go away.
@@ -696,6 +768,7 @@ impl App {
             }
             EnsureTray => {
                 tray::restart(self.mode, self.current_profile.clone(), self.peek);
+                tray::set_select(self.select);
                 Task::none()
             }
             SetRegion(gx, gy, gw, gh) => {
@@ -722,6 +795,17 @@ impl App {
                     self.peek = on;
                     tray::set_peek(on);
                 }
+                Task::none()
+            }
+            SelectText(want) => {
+                let on = want.unwrap_or(!self.select);
+                if on && self.mode != OverlayMode::Active {
+                    if let Some(reply) = reply {
+                        reply.err("no translations shown");
+                    }
+                    return Task::none();
+                }
+                self.set_select(on);
                 Task::none()
             }
             Translation(want) => {
@@ -1155,6 +1239,7 @@ impl App {
             "profile": self.current_profile,
             "model": model,
             "translation": c.translation.enabled,
+            "select_text": self.select,
             "ocr": ocr,
             "vertical": vertical,
             "last_latency_ms": latency,
@@ -1521,7 +1606,7 @@ impl App {
         let placed = self.boxes.iter().filter_map(|b| b.placed);
         let subtitle = self.subtitle.as_ref().and_then(|s| s.placed);
         let drawn = placed.chain(subtitle).filter(|_| boxes).map(|p| (p.left, p.top, p.width, p.shown_height));
-        x11_shape(self.width, self.height, cfg().overlay.border_width, drawn)
+        x11_shape(self.width, self.height, cfg().overlay.border_width, drawn, self.select)
     }
 
     fn input_region(&self) -> Task<Message> {
@@ -1531,8 +1616,141 @@ impl App {
         // Paused is drawn like Hidden: click-through everywhere.
         let mode = if self.paused { OverlayMode::Hidden } else { self.mode };
         match self.surface {
-            Some(id) => Task::done(input_region_msg(id, mode, self.width, self.height)),
+            Some(id) => {
+                let boxes = self.selectable_rects();
+                self.input_boxes.replace(boxes.clone());
+                self.region_sent.set(true);
+                Task::done(input_region_msg(id, mode, self.width, self.height, boxes))
+            }
             None => Task::none(),
+        }
+    }
+
+    /// The drawn boxes whose text the pointer can select right now, as
+    /// whole-px rects (x, y, w, h) inside the overlay: all of them with
+    /// `select-text` on, none otherwise.
+    fn selectable_rects(&self) -> Vec<(i32, i32, i32, i32)> {
+        let shown = self.mode == OverlayMode::Active && !(self.paused || self.peek || self.blank);
+        if !(self.select && shown) {
+            return Vec::new();
+        }
+        let placed = self.boxes.iter().filter_map(|b| b.placed);
+        let subtitle = self.subtitle.as_ref().and_then(|s| s.placed);
+        placed
+            .chain(subtitle)
+            .filter_map(|p| clip_rect((p.left, p.top, p.width, p.shown_height), self.width, self.height))
+            .collect()
+    }
+
+    /// `select-text` on or off. Off also drops the selection.
+    fn set_select(&mut self, on: bool) {
+        if on == self.select {
+            return;
+        }
+        self.select = on;
+        self.selection = None;
+        self.last_press = None;
+        tray::set_select(on);
+    }
+
+    /// The text of `target` as drawn, and where its text area starts.
+    fn sel_layout(&self, target: SelTarget) -> Option<(&str, iced_graphics::text::Paragraph, Point)> {
+        let (content, p, centered) = match target {
+            SelTarget::Box(i) => {
+                let b = self.boxes.get(i)?;
+                (b.text.as_str(), b.placed?, false)
+            }
+            SelTarget::Subtitle => {
+                let s = self.subtitle.as_ref()?;
+                (s.text.as_str(), s.placed?, true)
+            }
+        };
+        let pad = cfg().render.padding as f32;
+        let para = textsel::layout(content, p.size.max(1.0), p.width - 2.0 * pad, centered);
+        Some((content, para, Point::new(p.left + pad, p.top + pad)))
+    }
+
+    /// Where the pointer is in `target`'s text.
+    fn sel_pos(&self, target: SelTarget) -> Option<textsel::Pos> {
+        let (_, para, origin) = self.sel_layout(target)?;
+        textsel::hit(&para, self.cursor.x - origin.x, self.cursor.y - origin.y)
+    }
+
+    /// A press on a selectable box: one click starts a drag selection, a
+    /// second one takes the word, a third the whole box.
+    fn on_select_press(&mut self, target: SelTarget) {
+        if !self.select {
+            return;
+        }
+        let Some((content, para, origin)) = self.sel_layout(target) else { return };
+        let Some(at) = textsel::hit(&para, self.cursor.x - origin.x, self.cursor.y - origin.y) else {
+            return;
+        };
+        let now = Instant::now();
+        let clicks = match self.last_press {
+            Some((when, at, on, n))
+                if on == target
+                    && now.duration_since(when) < MULTI_CLICK
+                    && (at.x - self.cursor.x).abs() <= MULTI_CLICK_SLOP
+                    && (at.y - self.cursor.y).abs() <= MULTI_CLICK_SLOP =>
+            {
+                n % 3 + 1
+            }
+            _ => 1,
+        };
+        let (anchor, head) = match clicks {
+            2 => textsel::word(&para, at),
+            3 => textsel::all(&para),
+            _ => (at, at),
+        };
+        let text_hash = xxhash_rust::xxh3::xxh3_64(content.as_bytes());
+        self.last_press = Some((now, self.cursor, target, clicks));
+        self.selection = Some(Selection { target, text_hash, anchor, head, dragging: clicks == 1 });
+        if clicks > 1 {
+            self.copy_selection();
+        }
+    }
+
+    /// Drop a selection whose text changed or went away.
+    fn prune_selection(&mut self) {
+        let Some(sel) = self.selection else { return };
+        let current = match sel.target {
+            SelTarget::Box(i) => self.boxes.get(i).map(|b| b.text.as_str()),
+            SelTarget::Subtitle => self.subtitle.as_ref().map(|s| s.text.as_str()),
+        };
+        let same = current.is_some_and(|t| xxhash_rust::xxh3::xxh3_64(t.as_bytes()) == sel.text_hash);
+        if !(self.select && same) {
+            self.selection = None;
+        }
+    }
+
+    /// Highlight rects of the selection, in overlay px.
+    fn selection_rects(&self) -> Vec<(f32, f32, f32, f32)> {
+        let Some(sel) = self.selection else { return Vec::new() };
+        let Some((_, para, origin)) = self.sel_layout(sel.target) else { return Vec::new() };
+        textsel::rects(&para, sel.anchor, sel.head)
+            .into_iter()
+            .map(|(x, y, w, h)| (origin.x + x, origin.y + y, w, h))
+            .collect()
+    }
+
+    /// Put the selected text on the clipboard (marked sensitive, like
+    /// copy-en). Never logged: only that something was copied.
+    fn copy_selection(&self) {
+        let Some(sel) = self.selection else { return };
+        let Some((_, para, _)) = self.sel_layout(sel.target) else { return };
+        let body = textsel::text(&para, sel.anchor, sel.head);
+        if body.trim().is_empty() {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("translate-copy".into())
+            .spawn(move || match copy_sensitive(&body) {
+                Ok(()) => eprintln!("translate: copied a selection to the clipboard"),
+                Err(e) => eprintln!("translate: copy failed: {e}"),
+            });
+        if let Err(e) = spawned {
+            eprintln!("translate: spawn copy failed: {e}");
         }
     }
 
@@ -1548,6 +1766,7 @@ impl App {
         if std::mem::take(&mut self.peek) {
             tray::set_peek(false);
         }
+        self.set_select(false);
         self.paused = false;
         let was_active = self.mode == OverlayMode::Active;
         if matches!(mode, OverlayMode::Active | OverlayMode::FrameOnly) {
@@ -1575,12 +1794,28 @@ impl App {
                 if self.drag.is_some() {
                     return self.apply_drag();
                 }
+                if let Some(sel) = self.selection.filter(|s| s.dragging) {
+                    if let Some(head) = self.sel_pos(sel.target) {
+                        self.selection = Some(Selection { head, ..sel });
+                    }
+                }
                 Task::none()
             }
-            mouse::Event::ButtonReleased(MouseButton::Left) => match self.drag.take() {
-                Some(d) if d.moved => self.finish_drag(),
-                _ => Task::none(),
-            },
+            mouse::Event::ButtonReleased(MouseButton::Left) => {
+                // A drag selection ends here: copy it, or forget a plain click.
+                if let Some(sel) = self.selection.filter(|s| s.dragging) {
+                    if sel.anchor == sel.head {
+                        self.selection = None;
+                    } else {
+                        self.selection = Some(Selection { dragging: false, ..sel });
+                        self.copy_selection();
+                    }
+                }
+                match self.drag.take() {
+                    Some(d) if d.moved => self.finish_drag(),
+                    _ => Task::none(),
+                }
+            }
             _ => Task::none(),
         }
     }
@@ -1726,13 +1961,20 @@ impl App {
             .width(Length::Fill)
             .height(Length::Fill)
             .push(frame);
-        for b in &self.boxes {
+        for (i, b) in self.boxes.iter().enumerate() {
             if let Some(p) = b.placed {
-                stack = stack.push(translation_box(&b.text, p, false));
+                let select = self.select.then_some(SelTarget::Box(i));
+                stack = stack.push(translation_box(&b.text, p, false, select));
             }
         }
         if let Some((s, p)) = subtitle {
-            stack = stack.push(translation_box(&s.text, p, true));
+            let select = self.select.then_some(SelTarget::Subtitle);
+            stack = stack.push(translation_box(&s.text, p, true, select));
+        }
+        // Over the text, see-through. Plain containers: presses still
+        // reach the box underneath.
+        for rect in self.selection_rects() {
+            stack = stack.push(selection_highlight(rect));
         }
         stack.into()
     }
@@ -1859,12 +2101,17 @@ fn zone(
 }
 
 /// A translation (or subtitle) box at its placed geometry, in
-/// overlay-logical px.
-fn translation_box(content: &str, p: Placed, centered: bool) -> Element<'static, Message> {
-    let r = &cfg().render;
+/// overlay-logical px. With `select` its text can be selected: it takes
+/// the pointer, and its border is the frame's, to show that it does.
+fn translation_box(content: &str, p: Placed, centered: bool, select: Option<SelTarget>) -> Element<'static, Message> {
+    let c = cfg();
+    let r = &c.render;
     let text_color = r.text_color.iced();
     let bg = r.background_color.iced();
-    let box_border = r.border_color.iced();
+    let (box_border, border_width) = match select {
+        Some(_) => (c.overlay.border_active.iced(), 2.0),
+        None => (r.border_color.iced(), 1.0),
+    };
     let radius = r.corner_radius;
     // A zero size trips a cosmic-text assert on the UI thread.
     let mut label = text(content.to_string())
@@ -1883,12 +2130,20 @@ fn translation_box(content: &str, p: Placed, centered: bool) -> Element<'static,
             background: Some(Background::Color(bg)),
             border: Border {
                 color: box_border,
-                width: 1.0,
+                width: border_width,
                 radius: radius.into(),
             },
             text_color: Some(text_color),
             ..Default::default()
         });
+    let body: Element<'static, Message> = match select {
+        Some(target) => mouse_area(body)
+            .interaction(Interaction::Text)
+            .on_move(move |at| Message::SelectMove(target, at))
+            .on_press(Message::SelectPress(target))
+            .into(),
+        None => body.into(),
+    };
 
     container(body)
         .padding(Padding {
@@ -1897,6 +2152,18 @@ fn translation_box(content: &str, p: Placed, centered: bool) -> Element<'static,
             right: 0.0,
             bottom: 0.0,
         })
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// One row of a text selection, drawn over the text.
+fn selection_highlight((x, y, w, h): (f32, f32, f32, f32)) -> Element<'static, Message> {
+    const TINT: Color = Color { r: 0.30, g: 0.55, b: 1.0, a: 0.45 };
+    let bar = container(Space::new().width(Length::Fixed(w)).height(Length::Fixed(h)))
+        .style(|_: &Theme| container::Style { background: Some(Background::Color(TINT)), ..Default::default() });
+    container(bar)
+        .padding(Padding { top: y.max(0.0), left: x.max(0.0), right: 0.0, bottom: 0.0 })
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -1983,21 +2250,8 @@ fn shrink_floor(r: &config::Render, glyph: Option<f32>, (lo, hi): (f32, f32)) ->
 /// Extent of `content` laid out like the rendered text (default font,
 /// line height and shaping; word-or-glyph wrap) at `size` within `width`.
 fn measure_text(content: &str, size: f32, width: f32) -> iced::Size {
-    // The renderer's own paragraph type: same font system and shaping.
-    use iced_runtime::core::text::{Paragraph as _, Renderer, Text};
-    type Paragraph = <iced::Renderer as Renderer>::Paragraph;
-    Paragraph::with_text(Text {
-        content,
-        bounds: iced::Size::new(width.max(1.0), f32::INFINITY),
-        size: iced::Pixels(size),
-        line_height: Default::default(),
-        font: iced::Font::DEFAULT,
-        align_x: Default::default(),
-        align_y: iced::alignment::Vertical::Top,
-        shaping: Default::default(),
-        wrapping: Wrapping::WordOrGlyph,
-    })
-    .min_bounds()
+    use iced_runtime::core::text::Paragraph as _;
+    textsel::layout(content, size, width, false).min_bounds()
 }
 
 /// The largest whole-px text size in [lo, hi] at which `content` fits
@@ -2244,9 +2498,15 @@ struct X11Shape {
 
 /// Shape of a shown `w`x`h` X11 overlay: the frame's `border` ring plus
 /// each drawn box (left, top, width, height), clipped to the window. The
-/// ring is also the only part that takes clicks (move/resize); boxes let
-/// them through to the game.
-fn x11_shape(w: i32, h: i32, border: f32, drawn: impl Iterator<Item = (f32, f32, f32, f32)>) -> X11Shape {
+/// ring takes clicks (move/resize); boxes let them through to the game,
+/// unless `boxes_take_input` (their text is being selected).
+fn x11_shape(
+    w: i32,
+    h: i32,
+    border: f32,
+    drawn: impl Iterator<Item = (f32, f32, f32, f32)>,
+    boxes_take_input: bool,
+) -> X11Shape {
     let border = (border.ceil() as i32).clamp(1, (w.min(h) / 2).max(1));
     let ring = [
         (0, 0, w, border),
@@ -2255,14 +2515,21 @@ fn x11_shape(w: i32, h: i32, border: f32, drawn: impl Iterator<Item = (f32, f32,
         (w - border, border, border, h - 2 * border),
     ];
     let mut shape = X11Shape { visible: ring.to_vec(), input: ring.to_vec() };
-    for (left, top, width, height) in drawn {
-        let (x0, y0) = ((left.floor() as i32).max(0), (top.floor() as i32).max(0));
-        let (x1, y1) = (((left + width).ceil() as i32).min(w), ((top + height).ceil() as i32).min(h));
-        if x1 > x0 && y1 > y0 {
-            shape.visible.push((x0, y0, x1 - x0, y1 - y0));
+    for rect in drawn.filter_map(|rect| clip_rect(rect, w, h)) {
+        shape.visible.push(rect);
+        if boxes_take_input {
+            shape.input.push(rect);
         }
     }
     shape
+}
+
+/// (left, top, width, height) as the whole-px rect covering it inside a
+/// `w`x`h` surface; None when nothing of it is inside.
+fn clip_rect((left, top, width, height): (f32, f32, f32, f32), w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
+    let (x0, y0) = ((left.floor() as i32).max(0), (top.floor() as i32).max(0));
+    let (x1, y1) = (((left + width).ceil() as i32).min(w), ((top + height).ceil() as i32).min(h));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
 /// Destroy surface `id` (ours to close: a retired or orphaned one).
@@ -2270,7 +2537,9 @@ fn close_surface(id: WindowId) -> Task<Message> {
     if on_x11() { iced::window::close(id) } else { Task::done(Message::RemoveWindow(id)) }
 }
 
-fn input_region_msg(id: WindowId, mode: OverlayMode, w: i32, h: i32) -> Message {
+/// The frame's `hit_border` ring takes the pointer, plus `boxes` (rects
+/// inside the surface: boxes whose text is being selected).
+fn input_region_msg(id: WindowId, mode: OverlayMode, w: i32, h: i32, boxes: Vec<(i32, i32, i32, i32)>) -> Message {
     let hb = cfg().overlay.hit_border as i32;
     Message::SetInputRegion {
         id,
@@ -2279,6 +2548,9 @@ fn input_region_msg(id: WindowId, mode: OverlayMode, w: i32, h: i32) -> Message 
             OverlayMode::FrameOnly | OverlayMode::Active => {
                 region.add(0, 0, w, h);
                 region.subtract(hb, hb, (w - 2 * hb).max(0), (h - 2 * hb).max(0));
+                for &(x, y, bw, bh) in &boxes {
+                    region.add(x, y, bw, bh);
+                }
             }
         }),
     }
@@ -3126,6 +3398,8 @@ fn spawn_capture(generation: u64, global: Rect) {
 
 /// The overlay is drawing boxes or a subtitle right now (UI thread's word).
 static BOXES_DRAWN: AtomicBool = AtomicBool::new(false);
+/// ...and their text is selectable (`select-text`).
+static SELECTING: AtomicBool = AtomicBool::new(false);
 /// The screen, boxes included, as the last `capture_screen` found it:
 /// (pipeline generation, hash).
 static SCREEN_SEEN: Mutex<Option<(u64, u64)>> = Mutex::new(None);
@@ -3145,6 +3419,12 @@ fn capture_screen(generation: u64, global: Rect) -> anyhow::Result<Option<image:
     if !BOXES_DRAWN.load(Ordering::Acquire) {
         *lock(&SCREEN_SEEN) = None;
         return shot().map(Some);
+    }
+    // Not while their text is being selected: the highlight is a change on
+    // the screen like any other, and a press that falls in the blink would
+    // go to the game. The screen is read again when `select-text` is off.
+    if SELECTING.load(Ordering::Acquire) {
+        return Ok(None);
     }
     let seen = (generation, frame_hash(&shot()?));
     if lock(&SCREEN_SEEN).replace(seen) == Some(seen) {
@@ -5757,7 +6037,7 @@ mod tests {
             rects.iter().any(|&(rx, ry, rw, rh)| x >= rx && x < rx + rw && y >= ry && y < ry + rh)
         };
         let boxes = [(10.4, 20.0, 100.2, 30.0), (150.0, 80.0, 100.0, 50.0), (-20.0, -5.0, 10.0, 3.0)];
-        let shape = x11_shape(200, 100, 3.0, boxes.into_iter());
+        let shape = x11_shape(200, 100, 3.0, boxes.into_iter(), false);
         // The ring is 3 px all the way round and is all that takes input.
         for (x, y) in [(0, 0), (199, 0), (0, 99), (199, 99), (100, 2), (100, 97), (2, 50), (197, 50)] {
             assert!(covers(&shape.visible, x, y) && covers(&shape.input, x, y), "ring at {x},{y}");
@@ -5772,8 +6052,14 @@ mod tests {
         assert!(shape.visible.contains(&(150, 80, 50, 20)));
         assert_eq!(shape.visible.len(), 4 + 2);
         assert!(shape.visible.iter().all(|r| r.0 >= 0 && r.1 >= 0 && r.0 + r.2 <= 200 && r.1 + r.3 <= 100));
+        // With their text selectable, the boxes take clicks too.
+        let selecting = x11_shape(200, 100, 3.0, boxes.into_iter(), true);
+        assert_eq!(selecting.visible, shape.visible);
+        assert!(covers(&selecting.input, 50, 30) && covers(&selecting.input, 160, 90));
+        assert!(!covers(&selecting.input, 130, 60));
+        assert_eq!(selecting.input.len(), 4 + 2);
         // A window smaller than two borders still gets a sane ring.
-        let tiny = x11_shape(4, 4, 3.0, std::iter::empty());
+        let tiny = x11_shape(4, 4, 3.0, std::iter::empty(), false);
         assert!(tiny.visible.iter().all(|r| r.2 >= 0 && r.3 >= 0 && r.0 + r.2 <= 4 && r.1 + r.3 <= 4));
     }
 }

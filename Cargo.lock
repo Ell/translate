@@ -7854,6 +7854,7 @@ dependencies = [
  "futures",
  "hound",
  "iced",
+ "iced_graphics",
  "iced_layershell",
  "iced_runtime",
  "image",

@@ -43,6 +43,9 @@ pub enum IpcCommand {
     /// Hide the translations (source text visible) while the pipeline
     /// keeps running. None = toggle.
     Peek(Option<bool>),
+    /// Let the pointer select (and copy) the shown text; the boxes take
+    /// clicks while it is on. None = toggle.
+    SelectText(Option<bool>),
     /// Translate what is read, or (false) only show it as read. None =
     /// toggle. Until the config is next loaded.
     Translation(Option<bool>),
@@ -84,6 +87,9 @@ impl IpcCommand {
             ("peek", None | Some("toggle")) => Self::Peek(None),
             ("peek", Some("on")) => Self::Peek(Some(true)),
             ("peek", Some("off")) => Self::Peek(Some(false)),
+            ("select-text", None | Some("toggle")) => Self::SelectText(None),
+            ("select-text", Some("on")) => Self::SelectText(Some(true)),
+            ("select-text", Some("off")) => Self::SelectText(Some(false)),
             ("translation", None | Some("toggle")) => Self::Translation(None),
             ("translation", Some("on")) => Self::Translation(Some(true)),
             ("translation", Some("off")) => Self::Translation(Some(false)),
@@ -120,6 +126,9 @@ impl IpcCommand {
             Self::Peek(None) => "peek".into(),
             Self::Peek(Some(true)) => "peek on".into(),
             Self::Peek(Some(false)) => "peek off".into(),
+            Self::SelectText(None) => "select-text".into(),
+            Self::SelectText(Some(true)) => "select-text on".into(),
+            Self::SelectText(Some(false)) => "select-text off".into(),
             Self::Translation(None) => "translation".into(),
             Self::Translation(Some(true)) => "translation on".into(),
             Self::Translation(Some(false)) => "translation off".into(),
