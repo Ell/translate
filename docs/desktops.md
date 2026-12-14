@@ -1,56 +1,56 @@
 # Setup by desktop
 
-How to start `translate` and bind its keys on each desktop, and what
-works where. The short version is in the [README](../README.md#keys).
+How to start `translate` and bind keys on each desktop. The short version
+is in the [README](../README.md#key-binds).
 
-The daemon picks a backend from the session it starts in:
+The daemon picks a backend from the session it starts in.
 
-| Desktop | Backend | Capture | What works |
+| Desktop | Backend | Captures | What works |
 |---|---|---|---|
-| Hyprland | `hyprland` | the game window itself | everything |
-| Sway 1.12+ | `sway` | the game window itself | everything except shortcut detection |
-| river, labwc, Wayfire, niri, other wlroots | `wayland` | the screen under the overlay | overlay, select, capture; no `auto`, no follow-focus |
-| X11, any window manager | `x11` | the game window itself | everything except shortcut detection |
-| GNOME, KDE Plasma, COSMIC (Wayland) | `x11` through XWayland | the game window, if it is an X11 client | as X11, for X11 games |
+| Hyprland | `hyprland` | the game window | everything |
+| Sway 1.12+ | `sway` | the game window | everything except `translate keys` |
+| river, labwc, Wayfire, niri, other wlroots | `wayland` | the screen under the overlay | no `auto`, no pause on focus change |
+| X11, any window manager | `x11` | the game window | everything except `translate keys` |
+| GNOME, KDE Plasma, COSMIC on Wayland | `x11` through XWayland | the game window, if the game is an X11 client | same as X11, for X11 games |
 
 `translate test-platform` prints the backend in use, the monitors and the
 focused window's geometry. `TRANSLATE_BACKEND=hyprland|sway|wayland|x11`
-overrides the choice (set it for the daemon *and* for the commands you
-bind).
+overrides the choice. Set it for the daemon and for the commands you
+bind.
 
 ## What has been tested
 
-- **Hyprland 0.56:** daily use.
-- **X11:** a bare X server, with gameplay video and simulated mouse input.
-- **XWayland mode and the generic `wayland` backend:** against Hyprland,
+- Hyprland 0.56. I use it daily.
+- X11, on a bare X server with gameplay video and simulated mouse input.
+- XWayland mode and the generic `wayland` backend, run against Hyprland
   with the backend forced.
-- **Sway:** written against Sway's IPC documentation and unit-tested on
-  sample data. Not yet run on a real Sway.
-- **Everything else on this page:** not run at all.
-- **`select-text`:** tested on X11 only so far.
+- The Sway backend is written against Sway's IPC docs and unit-tested on
+  sample data. It hasn't been run on a real Sway yet.
+- `select-text` has only been tested on X11.
+- Nothing else on this page has been run.
 
 Reports are welcome.
 
 ## Start it and bind keys
 
-Every desktop needs the same two things: start `translate` once at login,
-and bind keys to the commands. The overlay never takes keyboard focus, so
-these have to be *global* binds in the window manager or a hotkey daemon.
-A good starting set:
+On every desktop, start `translate` once at login and bind keys to the
+commands. The overlay doesn't take keyboard focus, so they have to be
+global binds in the window manager or a hotkey daemon. Suggested keys:
 
-| Key (suggestion) | Command | |
+| Key | Command | What it does |
 |---|---|---|
-| Super+T | `translate select` | drag out the region to translate |
-| Super+A | `translate auto` | find the focused game's dialogue box |
-| Super+Shift+T | `translate toggle` | show / hide |
-| hold Super+Z | `translate peek on` on press, `translate peek off` on release | look at the original; where release binds don't exist, bind `translate peek` (toggle) |
-| Super+C | `translate capture` | read the screen again now |
-| Super+Shift+C | `translate select-text` | make the shown text selectable with the mouse (toggle) |
+| Super+T | `translate select` | pick the region to translate |
+| Super+A | `translate auto` | find the dialogue box in the focused game |
+| Super+Shift+T | `translate toggle` | show or hide the overlay |
+| hold Super+Z | `translate peek on` on press, `translate peek off` on release | show the original text. Without release binds, bind `translate peek`, which toggles. |
+| Super+C | `translate capture` | read the screen again |
+| Super+Shift+C | `translate select-text` | turn mouse selection on or off |
 
 ## Hyprland
 
-Full support (0.5x with `ext-image-copy-capture` for per-window capture;
-older versions fall back to reading the screen). `hyprland.lua`:
+Everything works. Per-window capture needs Hyprland 0.5x with
+`ext-image-copy-capture`. Older versions read the screen instead.
+`hyprland.lua`:
 
 ```lua
 hl.on("hyprland.start", function() hl.exec_cmd("translate") end)
@@ -65,15 +65,16 @@ hl.bind("SUPER + SHIFT + R", hl.dsp.exec_cmd("translate read"))
 hl.bind("SUPER + ALT + D", hl.dsp.exec_cmd("translate dub toggle"))
 ```
 
-Classic `hyprland.conf`: `exec-once = translate`, `bind = SUPER, T, exec,
-translate select`, `bindr = SUPER, Z, exec, translate peek off`.
+Classic `hyprland.conf` uses `exec-once = translate`,
+`bind = SUPER, T, exec, translate select` and
+`bindr = SUPER, Z, exec, translate peek off`.
 `translate keys` lists the binds it finds in your Hyprland config and
 suggests free keys for the rest.
 
 ## Sway
 
-Needs Sway 1.12 for per-window capture (1.11 and older read the screen
-instead, like the generic backend below). `~/.config/sway/config`:
+Per-window capture needs Sway 1.12. Sway 1.11 and older read the screen,
+like the generic backend below. `~/.config/sway/config`:
 
 ```
 exec translate
@@ -86,27 +87,29 @@ bindsym --release $mod+z exec translate peek off
 
 ## river, labwc, Wayfire, niri and other wlroots compositors
 
-These have layer-shell and screencopy but no window list the daemon can
-read, so it reads the *screen* under the overlay rather than the game
-window. Its own boxes would be in that picture, so they come off the
-screen for the moment of each shot: a short blink, and only when the
-screen has changed. Differences from the full backends:
+These have layer-shell and screencopy, but no window list the daemon can
+read. It reads the screen under the overlay instead of the game window.
+Its own boxes would show up in that shot, so it hides them while it takes
+one. You'll see a short blink, and only when the screen has changed.
 
-- Set `behavior.poll_interval_ms` (e.g. `1500`) to have the screen checked
-  on a timer; with the default `0` it is read when you run `translate
-  select` / `capture` / `show`.
+What's different from the other backends:
+
+- Set `behavior.poll_interval_ms` (for example `1500`) to check the
+  screen on a timer. With the default `0` it's only read when you run
+  `translate select`, `capture` or `show`.
 - `translate auto` and `behavior.follow_focus` need a window list and
   don't work.
-- Changes hidden behind a fully opaque box can't be seen: keep some
-  transparency in `render.background_color` (the default has).
-- While `select-text` is on the screen isn't read, so the text doesn't
-  follow the game until you switch it off.
+- It can't see changes behind a fully opaque box. Keep some transparency
+  in `render.background_color`. The default has some.
+- The screen isn't read while `select-text` is on. The text won't follow
+  the game until you turn it off.
 
 Binds:
 
 ```sh
-# river-classic / river 0.3 (~/.config/river/init); river 0.4+ keeps the
-# init file for autostart, binds belong to your window manager
+# river-classic / river 0.3: ~/.config/river/init
+# river 0.4+ only uses the init file for autostart. Binds go in your
+# window manager.
 riverctl spawn translate
 riverctl map normal Super T spawn 'translate select'
 riverctl map normal Super+Shift T spawn 'translate toggle'
@@ -148,22 +151,25 @@ binds {
 
 ## X11 (i3, bspwm, awesome, Openbox, Xfce, dwm, Qtile, ...)
 
-Windows, focus and monitors come from EWMH and RandR, so any window
-manager works. The game window is captured by itself (Composite): the
-overlay and windows on top of it never end up in the OCR input.
+Windows, focus and monitors come from EWMH and RandR. Any window manager
+works. The game window is captured by itself through Composite. The
+overlay and any windows on top of it aren't in the OCR input.
 
-- The overlay is an override-redirect window cut (SHAPE extension) to
-  exactly what it draws, so it works with or without a compositing
-  manager. With one (picom, xfwm4's, KWin, Mutter) the boxes are also
-  see-through as configured; without one they are opaque.
-- Only the frame's border takes clicks: drag the top edge to move it, the
-  other edges and the corners to resize. Boxes are click-through.
-- `translate select` has a built-in rubber band (drag; right click or any
-  key cancels). The clipboard is served by the daemon itself and goes
-  away when it quits.
-- picom draws shadows around shaped windows; exclude the overlay:
-  `rules = ({ match = "class_g = 'translate-overlay'"; shadow = false; fade = false; blur-background = false; });`
-  (picom v12+; older: `shadow-exclude = [ "class_g = 'translate-overlay'" ];`).
+- The overlay is an override-redirect window, cut with the SHAPE
+  extension to what it draws. It works with or without a compositing
+  manager. With one (picom, xfwm4's, KWin, Mutter) the boxes are
+  see-through as configured. Without one they're opaque.
+- Only the frame's border takes clicks. Drag the top edge to move it, and
+  the other edges or the corners to resize. Boxes are click-through.
+- `translate select` draws its own rubber band. Right click or any key
+  cancels.
+- The daemon serves the clipboard itself. Copied text goes away when the
+  daemon quits.
+- picom draws shadows around shaped windows. On picom v12 and newer,
+  exclude the overlay with
+  `rules = ({ match = "class_g = 'translate-overlay'"; shadow = false; fade = false; blur-background = false; });`.
+  On older versions use
+  `shadow-exclude = [ "class_g = 'translate-overlay'" ];`.
 
 ```
 # i3: ~/.config/i3/config
@@ -187,7 +193,7 @@ super + z
 ```
 
 ```lua
--- awesome: rc.lua (globalkeys); awful.spawn.once("translate") to start it
+-- awesome: rc.lua (globalkeys). Start it with awful.spawn.once("translate").
 awful.key({ modkey }, "t", function() awful.spawn("translate select") end),
 awful.key({ modkey, "Shift" }, "t", function() awful.spawn("translate toggle") end),
 awful.key({ modkey }, "z", function() awful.spawn("translate peek on") end,
@@ -202,9 +208,9 @@ awful.key({ modkey }, "z", function() awful.spawn("translate peek on") end,
 ```
 
 ```sh
-# Xfce: Settings → Keyboard → Application Shortcuts, or:
+# Xfce: Settings > Keyboard > Application Shortcuts, or:
 xfconf-query -c xfce4-keyboard-shortcuts -p '/commands/custom/<Super>t' -n -t string -s 'translate select'
-# start at login: Settings → Session and Startup → Application Autostart
+# start at login: Settings > Session and Startup > Application Autostart
 ```
 
 ```c
@@ -222,34 +228,36 @@ Key([mod, "shift"], "t", lazy.spawn("translate toggle")),
 Key([mod], "z", lazy.spawn("translate peek")),
 ```
 
-Holding a key repeats it on X11, and some setups report that as release +
-press pairs; `peek on` / `peek off` are safe to repeat.
+Holding a key repeats it on X11. Some setups report that as release and
+press pairs. `peek on` and `peek off` are safe to repeat.
 
 ## GNOME, KDE Plasma, COSMIC (Wayland sessions)
 
-These compositors don't offer what the native Wayland backends need
-(GNOME: no layer-shell; KDE and COSMIC: no screencopy), so the daemon
-runs its X11 backend through XWayland. It says so in the log.
+GNOME has no layer-shell. KDE and COSMIC have no screencopy. The native
+Wayland backends need both, so here the daemon runs its X11 backend
+through XWayland. It says so in the log.
 
-- It can read **X11 game windows only**. Wine/Proton games are X11
-  clients unless you turned the Wayland driver on; for native games force
-  X11 (`SDL_VIDEODRIVER=x11`, `QT_QPA_PLATFORM=xcb`). A native Wayland
-  window is invisible to it.
-- The overlay is an X11 window above everything (including fullscreen),
-  see-through, click-through except the frame border.
+- It can only read X11 game windows. Wine and Proton games are X11
+  clients unless you turned the Wayland driver on. For native games,
+  force X11 with `SDL_VIDEODRIVER=x11` or `QT_QPA_PLATFORM=xcb`. It can't
+  see a native Wayland window.
+- The overlay is an X11 window that stays above everything, fullscreen
+  included. It's see-through, and click-through except for the frame
+  border.
 - `translate select` covers the screen with a see-through window for the
-  drag; right click cancels.
-- Positions and sizes are in XWayland's own pixels. At 100% display
-  scale that is the same as everywhere else; fractional or 2x scaling
-  has not been tested here, and how X pixels relate to the screen then
-  depends on the desktop (KDE: "Apply scaling themselves" for legacy
-  X11 apps is the setting that keeps them 1:1).
-- If you can log into the X11 session of the same desktop instead, that
-  is the better-trodden path.
+  drag. Right click cancels.
+- Positions and sizes are in XWayland's own pixels. At 100% display scale
+  that's the same as everywhere else. Fractional and 2x scaling haven't
+  been tested. How X pixels map to the screen then depends on the
+  desktop. On KDE, set legacy X11 apps to "Apply scaling themselves" to
+  keep them 1:1.
+- If the desktop has an X11 session, use that instead. It's better
+  tested.
 
-KDE: System Settings → Keyboard → Shortcuts → Add New → Command or
-Script, one entry per command; System Settings → Autostart → Add →
-`translate`. No release binds: use `translate peek`.
+KDE: add one entry per command under System Settings > Keyboard >
+Shortcuts > Add New > Command or Script. For autostart, use System
+Settings > Autostart > Add and pick `translate`. KDE has no release
+binds, so use `translate peek`.
 
 GNOME:
 
@@ -262,16 +270,17 @@ gsettings set $S command 'translate select'
 gsettings set $S binding '<Super>t'
 ```
 
-(one path per command; list them all in `custom-keybindings`). Autostart:
-a `translate.desktop` in `~/.config/autostart`, or GNOME Tweaks → Startup
-Applications.
+Use one path per command and list them all in `custom-keybindings`. For
+autostart, put a `translate.desktop` in `~/.config/autostart` or use
+GNOME Tweaks > Startup Applications.
 
 ## Tray
 
 The tray icon is a StatusNotifierItem. It shows in waybar's `tray`
-module (the usual choice on Hyprland, Sway, river, labwc, Wayfire,
-niri), swaybar, KDE Plasma, Xfce's panel (Status Tray plugin),
-lxqt-panel and COSMIC's panel. GNOME needs the "AppIndicator and
-KStatusNotifierItem Support" extension. i3bar and polybar only speak the
-old XEmbed protocol: bridge with `snixembed`. Everything the tray does is
-also a command, so it is optional.
+module, which is the usual choice on Hyprland, Sway, river, labwc,
+Wayfire and niri. It also shows in swaybar, KDE Plasma, Xfce's panel
+(Status Tray plugin), lxqt-panel and COSMIC's panel. GNOME needs the
+"AppIndicator and KStatusNotifierItem Support" extension. i3bar and
+polybar only do the old XEmbed protocol. Use `snixembed` as a bridge.
+
+The tray is optional. Everything it does is also a command.
