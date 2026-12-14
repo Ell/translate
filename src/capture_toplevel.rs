@@ -2,12 +2,13 @@
 // window's buffer directly, bypassing the composited output (so our own
 // layer-shell overlay is never in the buffer).
 //
-// Selection: hyprctl clients -j gives us each window's global rect; we
-// pick the visible one with the largest overlap with the user's drag
-// region. The window's `stableId` is matched against the identifier event
+// Selection: the platform backend (platform.rs) picks the visible window
+// with the largest overlap with the user's drag region and gives us its
+// global rect. Its `identifier` is matched against the identifier event
 // from ext-foreign-toplevel-list-v1.
 
 use crate::capture::{decode_rect, make_shm, pick_shm_format, pump};
+use crate::platform::{self, Window};
 use anyhow::{Result, anyhow, bail};
 use image::RgbaImage;
 use std::os::fd::{AsFd, OwnedFd};
@@ -42,138 +43,10 @@ const POLL_SLICE: Duration = Duration::from_millis(100);
 /// Consecutive buffer_constraints failures tolerated before giving up.
 const MAX_CONSTRAINT_RETRIES: u32 = 10;
 
-/// Geometry of a Hyprland client window in global logical coords.
-/// `identifier` is the ext-foreign-toplevel identifier; `class` and
-/// `initial_title` only key the per-game dub cast. Never log any of them
-/// (no Debug derive on purpose).
-#[derive(Clone)]
-pub struct HyprWindow {
-    pub identifier: String,
-    pub x: i32,
-    pub y: i32,
-    pub w: i32,
-    pub h: i32,
-    pub class: String,
-    pub initial_title: String,
-}
-
-fn hyprctl_json(what: &str) -> Result<serde_json::Value> {
-    let out = std::process::Command::new("hyprctl").args([what, "-j"]).output()?;
-    if !out.status.success() {
-        bail!("hyprctl {what} exit {}", out.status);
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
-}
-
-/// Parse one `hyprctl clients -j` entry. Hyprland 0.56 reports the
-/// foreign-toplevel identifier as `stableId`; older versions used the
-/// bare-hex `address`.
-fn window_from_json(c: &serde_json::Value) -> Option<HyprWindow> {
-    let at = c.get("at")?.as_array()?;
-    let size = c.get("size")?.as_array()?;
-    if at.len() != 2 || size.len() != 2 {
-        return None;
-    }
-    let identifier = c
-        .get("stableId")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| c.get("address").and_then(|v| v.as_str()).map(strip_0x))
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    let (w, h) = (size[0].as_i64()? as i32, size[1].as_i64()? as i32);
-    if w <= 0 || h <= 0 {
-        return None;
-    }
-    let string = |k: &str| c.get(k).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    Some(HyprWindow {
-        identifier,
-        x: at[0].as_i64()? as i32,
-        y: at[1].as_i64()? as i32,
-        w,
-        h,
-        class: string("class"),
-        initial_title: string("initialTitle"),
-    })
-}
-
-fn strip_0x(s: &str) -> &str {
-    s.strip_prefix("0x").unwrap_or(s)
-}
-
-/// Find the on-screen Hyprland window with the largest overlap with
-/// `(x, y, w, h)`. Hidden/unmapped windows and windows on workspaces not
-/// currently shown are skipped; the topmost (fullscreen > floating > tiled)
-/// substantially overlapping window wins, then overlap, then recent focus.
-pub fn pick_window_for_region(x: i32, y: i32, w: u32, h: u32) -> Result<HyprWindow> {
-    let clients = hyprctl_json("clients")?;
-    let clients = clients.as_array().ok_or_else(|| anyhow!("hyprctl clients json not array"))?;
-    let monitors = hyprctl_json("monitors")?;
-
-    // Shown workspaces: each monitor's active one plus its open special
-    // workspace (id 0 = none).
-    let mut visible: Vec<i64> = Vec::new();
-    for m in monitors.as_array().into_iter().flatten() {
-        for key in ["activeWorkspace", "specialWorkspace"] {
-            let id = m.get(key).and_then(|ws| ws.get("id")).and_then(|v| v.as_i64());
-            if let Some(id) = id.filter(|&id| id != 0) {
-                visible.push(id);
-            }
-        }
-    }
-
-    let flag = |c: &serde_json::Value, k: &str, default: bool| {
-        c.get(k).and_then(|v| v.as_bool()).unwrap_or(default)
-    };
-    // Candidates: (window, overlap, stacking layer, focusHistoryID).
-    let mut cands: Vec<(HyprWindow, i64, u8, i64)> = Vec::new();
-    for c in clients {
-        if flag(c, "hidden", false) || !flag(c, "mapped", true) {
-            continue;
-        }
-        let ws = c.get("workspace").and_then(|ws| ws.get("id")).and_then(|v| v.as_i64());
-        if !flag(c, "pinned", false) && !ws.is_some_and(|id| visible.contains(&id)) {
-            continue;
-        }
-        let Some(win) = window_from_json(c) else { continue };
-        let iw = ((x + w as i32).min(win.x + win.w) - x.max(win.x)).max(0) as i64;
-        let ih = ((y + h as i32).min(win.y + win.h) - y.max(win.y)).max(0) as i64;
-        let area = iw * ih;
-        if area <= 0 {
-            continue;
-        }
-        // Hyprland draws fullscreen over floating over tiled, so the window
-        // the user sees in the region is the highest layer covering it.
-        let fullscreen = c
-            .get("fullscreen")
-            .is_some_and(|v| v.as_bool().unwrap_or(false) || v.as_i64().unwrap_or(0) > 0);
-        let layer = if fullscreen { 2 } else if flag(c, "floating", false) { 1 } else { 0 };
-        let focus = c.get("focusHistoryID").and_then(|v| v.as_i64()).unwrap_or(i64::MAX);
-        cands.push((win, area, layer, focus));
-    }
-    // Among windows covering at least half as much of the region as the
-    // best one: top layer first, then overlap, then most recently focused.
-    let max_area = cands.iter().map(|c| c.1).max().unwrap_or(0);
-    let best = cands
-        .into_iter()
-        .filter(|c| c.1 * 2 >= max_area)
-        .min_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.3.cmp(&b.3)))
-        .map(|c| (c.0, c.1, c.3));
-    best.map(|(w, _, _)| w)
-        .ok_or_else(|| anyhow!("no visible window overlaps region {x},{y} {w}x{h}"))
-}
-
-/// The focused Hyprland window (`hyprctl activewindow -j`; `{}` when
-/// nothing has focus).
-pub fn focused_window() -> Result<HyprWindow> {
-    let c = hyprctl_json("activewindow")?;
-    window_from_json(&c).ok_or_else(|| anyhow!("no focused window"))
-}
-
 /// Intersect a global logical region with `win`, returning it in
 /// window-local logical px, or None if they don't overlap.
 pub fn window_local_rect(
-    win: &HyprWindow,
+    win: &Window,
     x: i32,
     y: i32,
     w: u32,
@@ -481,7 +354,7 @@ pub struct CaptureStream {
 impl CaptureStream {
     /// `local_rect` is in window-logical px; the window's logical size from
     /// `win` is used with the buffer size to compute `scale()`.
-    pub fn open_with_window(win: &HyprWindow, local_rect: (u32, u32, u32, u32)) -> Result<Self> {
+    pub fn open_with_window(win: &Window, local_rect: (u32, u32, u32, u32)) -> Result<Self> {
         let conn = Connection::connect_to_env()?;
         let mut queue: EventQueue<State> = conn.new_event_queue();
         let qh = queue.handle();
@@ -839,7 +712,7 @@ pub fn debug_stream_cli(args: &[String]) -> Result<()> {
         None => 10.0,
     };
 
-    let win = pick_window_for_region(gx, gy, gw, gh)?;
+    let win = platform::get().window_for_region(gx, gy, gw, gh)?;
     let local = window_local_rect(&win, gx, gy, gw, gh)
         .ok_or_else(|| anyhow!("region doesn't overlap the picked window"))?;
     println!(

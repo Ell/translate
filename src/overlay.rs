@@ -29,6 +29,7 @@
 // into free space). Name plates stay one line, widened to fit.
 
 use crate::dub::{self, DubMode};
+use crate::platform::{self, Output};
 use crate::{audio, autoregion, capture, capture_toplevel, cast, config, decide, identity, ipc, ocr, translate, tray};
 use arc_swap::ArcSwap;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -163,17 +164,6 @@ struct DragState {
     moved: bool,
 }
 
-/// A monitor in global logical coords (hyprctl monitors).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Output {
-    name: String,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    focused: bool,
-}
-
 /// What to do with a fresh monitor list (see `lookup_outputs`).
 #[derive(Debug, Clone, Copy)]
 enum AfterOutputs {
@@ -245,13 +235,13 @@ enum Message {
     SubtitleExpired(u64),
     AutoHideTimerFired(u64),
     PollTick,
-    /// Monitor list (None if hyprctl failed) and what to do with it.
+    /// Monitor list (None if the lookup failed) and what to do with it.
     Outputs(Option<Vec<Output>>, AfterOutputs),
     SurfaceOpened(WindowId),
     SurfaceClosed(WindowId),
-    /// Hyprland reported a monitor added/removed (or the slow poll ticked).
+    /// The platform reported a monitor added/removed (or the slow poll ticked).
     MonitorsChanged,
-    /// Monitors holding our layer surface(s), per hyprctl, checked after
+    /// Monitors holding our layer surface(s), per the platform, checked after
     /// surface `WindowId` opened.
     LandedOn(WindowId, Option<Vec<String>>),
     /// follow_focus: whether the captured window is the focused one.
@@ -323,7 +313,7 @@ impl App {
             iced::window::close_events().map(Message::SurfaceClosed),
             Subscription::run(ipc_subscription),
             Subscription::run(render_updates_subscription),
-            Subscription::run(hyprland_events),
+            Subscription::run(platform_events),
         ];
         if poll_ms > 0 && self.mode == OverlayMode::Active && !self.paused {
             subs.push(
@@ -1088,7 +1078,7 @@ impl App {
         .to_string()
     }
 
-    /// Global rect of the overlay. Without a known output (no hyprctl),
+    /// Global rect of the overlay. Without a known output (lookup failed),
     /// assume one at the origin.
     fn global_rect(&self) -> Rect {
         let (ox, oy) = self.output.as_ref().map_or((0, 0), |o| (o.x, o.y));
@@ -1146,7 +1136,7 @@ impl App {
                     self.margin_top,
                     self.margin_left
                 );
-                // pick_window_for_region looks at clients, not layers, so the
+                // window_for_region looks at clients, not layers, so the
                 // worker doesn't need our new geometry committed first.
                 let pipeline = if self.mode == OverlayMode::Active {
                     self.start_pipeline()
@@ -1158,7 +1148,7 @@ impl App {
             AfterOutputs::Reopen => self.reopen(),
             AfterOutputs::Check => {
                 if !fresh {
-                    return Task::none(); // hyprctl failed: don't act on a stale list
+                    return Task::none(); // lookup failed: don't act on a stale list
                 }
                 // A layer surface dies with its output, and the compositor's
                 // close doesn't always reach us (iced_layershell drops it
@@ -1222,7 +1212,7 @@ impl App {
         Task::batch([open, self.pipeline_if_active()])
     }
 
-    /// After `id` opened: if hyprctl shows our surface on a monitor other
+    /// After `id` opened: if the platform shows our surface on a monitor other
     /// than the one we asked for (or we didn't know), follow reality so
     /// the capture region matches what's on screen.
     fn on_landed(&mut self, id: WindowId, monitors: Option<Vec<String>>) -> Task<Message> {
@@ -2093,8 +2083,8 @@ fn off_thread<T: Send + 'static>(
     async move { rx.await.ok() }
 }
 
-/// Fetch the monitor list via hyprctl on a helper thread (it spawns a
-/// process, so never on the UI thread), then continue with `then`.
+/// Fetch the monitor list on a helper thread (the lookup blocks, so
+/// never on the UI thread), then continue with `then`.
 fn lookup_outputs(then: AfterOutputs) -> Task<Message> {
     Task::perform(off_thread(query_outputs), move |outputs| {
         Message::Outputs(outputs.flatten(), then)
@@ -2691,12 +2681,12 @@ fn worker_main(generation: u64, global: Rect) {
 /// the crop sits inside the overlay.
 fn open_stream(
     global: Rect,
-) -> anyhow::Result<(capture_toplevel::CaptureStream, capture_toplevel::HyprWindow, (u32, u32))> {
+) -> anyhow::Result<(capture_toplevel::CaptureStream, platform::Window, (u32, u32))> {
     let (gx, gy, gw, gh) = global;
-    let win = capture_toplevel::pick_window_for_region(gx, gy, gw, gh)?;
+    let win = platform::get().window_for_region(gx, gy, gw, gh)?;
     let (local, offset) = window_local_rect(global, &win)
         .ok_or_else(|| anyhow::anyhow!("region doesn't overlap the window"))?;
-    // Same hyprctl snapshot for the local rect and the scale.
+    // Same window snapshot for the local rect and the scale.
     let stream = capture_toplevel::CaptureStream::open_with_window(&win, local)?;
     remember_captured(&win);
     let (lx, ly, lw, lh) = local;
@@ -2723,7 +2713,7 @@ fn pump(
     stream: &mut capture_toplevel::CaptureStream,
     generation: u64,
     global: Rect,
-    win: &capture_toplevel::HyprWindow,
+    win: &platform::Window,
     offset: (u32, u32),
 ) -> anyhow::Result<PumpEnd> {
     use capture_toplevel::FrameEvent;
@@ -2788,9 +2778,9 @@ fn pump(
 /// True if the window under `global` is now a different one or moved /
 /// resized. Lookup errors (e.g. workspace switched away) count as no
 /// change; a closed window surfaces as Stopped instead.
-fn window_changed(global: Rect, win: &capture_toplevel::HyprWindow) -> bool {
+fn window_changed(global: Rect, win: &platform::Window) -> bool {
     let (gx, gy, gw, gh) = global;
-    match capture_toplevel::pick_window_for_region(gx, gy, gw, gh) {
+    match platform::get().window_for_region(gx, gy, gw, gh) {
         Ok(now) => {
             now.identifier != win.identifier
                 || (now.x, now.y, now.w, now.h) != (win.x, win.y, win.w, win.h)
@@ -2815,7 +2805,7 @@ fn sleep_while(d: Duration, live: &dyn Fn() -> bool) {
 /// the overlay (logical px), or None if they don't overlap.
 fn window_local_rect(
     global: Rect,
-    win: &capture_toplevel::HyprWindow,
+    win: &platform::Window,
 ) -> Option<((u32, u32, u32, u32), (u32, u32))> {
     let (gx, gy, gw, gh) = global;
     let x0 = gx.max(win.x);
@@ -2906,10 +2896,10 @@ fn run_capture(generation: u64, global: Rect) -> anyhow::Result<()> {
 
 fn capture_via_toplevel(global: Rect) -> anyhow::Result<(image::RgbaImage, RenderMap)> {
     let (gx, gy, gw, gh) = global;
-    let win = capture_toplevel::pick_window_for_region(gx, gy, gw, gh)?;
+    let win = platform::get().window_for_region(gx, gy, gw, gh)?;
     let (local, offset) = window_local_rect(global, &win)
         .ok_or_else(|| anyhow::anyhow!("region doesn't overlap the window"))?;
-    // A one-frame stream, so the scale comes from the same hyprctl
+    // A one-frame stream, so the scale comes from the same window
     // snapshot as `local`.
     let mut stream = capture_toplevel::CaptureStream::open_with_window(&win, local)?;
     remember_captured(&win);
@@ -3833,7 +3823,7 @@ const AUTO_BUDGET: Duration = Duration::from_secs(6);
 fn detect_region(seq: u64) -> Option<Rect> {
     let live = || AUTO_SEQ.load(Ordering::Acquire) == seq;
     let run = || -> anyhow::Result<Option<Rect>> {
-        let win = autoregion::active_window()?;
+        let win = platform::get().focused_window()?;
         let c = cfg();
         let ocr = cached_ocr(&ocr_config(&c.ocr, effective_language(&c)))?;
         let t0 = Instant::now();
@@ -4545,7 +4535,7 @@ fn observe_line(engines: &mut HashMap<String, identity::Engine>, line: &ScreenLi
 /// The cast observer's local helpers: the LLM, the decision model and
 /// frames of the game window (captured once per line, on demand).
 struct LiveOracles {
-    win: Option<capture_toplevel::HyprWindow>,
+    win: Option<platform::Window>,
     max_pixels: u32,
     frame: OnceLock<Option<Arc<image::RgbaImage>>>,
 }
@@ -5109,7 +5099,7 @@ fn line_emotion(line: &ScreenLine, deadline: Instant) -> Option<String> {
 }
 
 /// One frame of the whole window (buffer px). Blocking.
-fn capture_window(win: &capture_toplevel::HyprWindow) -> anyhow::Result<image::RgbaImage> {
+fn capture_window(win: &platform::Window) -> anyhow::Result<image::RgbaImage> {
     let rect = (0, 0, win.w.max(1) as u32, win.h.max(1) as u32);
     let mut stream = capture_toplevel::CaptureStream::open_with_window(win, rect)?;
     match stream.next_event(Duration::from_secs(1), &|| true)? {
@@ -5326,21 +5316,10 @@ fn query_vram() -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// hyprctl
+// Platform: monitors, focus
 // ---------------------------------------------------------------------------
 
-/// Fallback re-check interval when Hyprland's event socket is unavailable.
-const MONITOR_POLL: Duration = Duration::from_secs(5);
-/// Quiet time after a monitor event before re-checking (events come in
-/// bursts, and hyprctl should reflect them by then).
-const MONITOR_SETTLE: Duration = Duration::from_millis(300);
-
-/// Debounce for focus changes (alt-tab passes through windows).
-const FOCUS_SETTLE: Duration = Duration::from_millis(150);
-/// Read timeout of the event socket: how often deadlines are checked.
-const EVENT_TICK: Duration = Duration::from_millis(50);
-
-enum HyprEvent {
+enum WmEvent {
     /// Monitor added/removed (or the slow poll ticked).
     Monitors,
     /// follow_focus: whether the captured window is now the focused one.
@@ -5348,115 +5327,35 @@ enum HyprEvent {
 }
 
 /// Monitor hotplug → `MonitorsChanged`; focus changes → `GameFocus`.
-/// Reads Hyprland's event socket on its own thread; every other event line
-/// (some carry window titles) is skipped by prefix, and nothing from an
-/// event line is ever logged. Reconnects after errors; while the socket is
-/// unavailable it ticks every MONITOR_POLL instead.
-fn hyprland_events() -> impl futures::Stream<Item = Message> {
+/// The platform's watcher runs on its own thread, which is also where a
+/// focus change gets its (blocking) `game_focused` lookup.
+fn platform_events() -> impl futures::Stream<Item = Message> {
     use futures::StreamExt;
-    let (tx, rx) = unbounded::<HyprEvent>();
+    let (tx, rx) = unbounded::<WmEvent>();
     if let Err(e) = std::thread::Builder::new()
-        .name("translate-hypr-events".into())
-        .spawn(move || watch_hyprland(tx))
+        .name("translate-wm-events".into())
+        .spawn(move || watch_platform(tx))
     {
-        eprintln!("translate: spawn hyprland watcher failed: {e}");
+        eprintln!("translate: spawn platform watcher failed: {e}");
     }
     rx.map(|event| match event {
-        HyprEvent::Monitors => Message::MonitorsChanged,
-        HyprEvent::Focus(focused) => Message::GameFocus(focused),
+        WmEvent::Monitors => Message::MonitorsChanged,
+        WmEvent::Focus(focused) => Message::GameFocus(focused),
     })
 }
 
-fn hypr_event_socket() -> Option<std::path::PathBuf> {
-    let sig = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
-    [ipc::runtime_dir().join("hypr"), std::path::PathBuf::from("/tmp/hypr")]
-        .into_iter()
-        .map(|dir| dir.join(&sig).join(".socket2.sock"))
-        .find(|p| p.exists())
-}
-
-fn watch_hyprland(tx: UnboundedSender<HyprEvent>) {
-    use std::io::{BufRead, ErrorKind};
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
-        return; // not Hyprland: nothing to watch or poll
-    }
-    let mut polling = false;
-    loop {
-        let Some(stream) = hypr_event_socket().and_then(|p| std::os::unix::net::UnixStream::connect(p).ok())
-        else {
-            if !polling {
-                eprintln!(
-                    "translate: hyprland event socket unavailable; re-checking monitors every {}s",
-                    MONITOR_POLL.as_secs()
-                );
-                polling = true;
-            }
-            std::thread::sleep(MONITOR_POLL);
-            if tx.unbounded_send(HyprEvent::Monitors).is_err() {
-                return;
-            }
-            continue;
-        };
-        if polling {
-            // Something may have changed while we weren't listening.
-            polling = false;
-            if tx.unbounded_send(HyprEvent::Monitors).is_err() {
-                return;
-            }
-        }
-        let _ = stream.set_read_timeout(Some(EVENT_TICK));
-        let mut reader = std::io::BufReader::new(stream);
-        let mut line = Vec::new(); // bytes: titles needn't be UTF-8
-        // Deadlines: act once the burst of events has settled.
-        let mut monitors_due: Option<Instant> = None;
-        let mut focus_due: Option<Instant> = None;
-        loop {
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) => break, // compositor restarted
-                Ok(_) if line.ends_with(b"\n") => {
-                    // monitoradded / monitoraddedv2 / monitorremoved(v2)
-                    if line.starts_with(b"monitoradded") || line.starts_with(b"monitorremoved") {
-                        monitors_due = Some(Instant::now() + MONITOR_SETTLE);
-                    } else if line.starts_with(b"activewindowv2>>") {
-                        // An empty address = focus went to nothing (a layer
-                        // surface such as our overlay, or an empty
-                        // workspace): never a reason to pause.
-                        let addr = line[b"activewindowv2>>".len()..].trim_ascii();
-                        if !addr.is_empty() && addr != b"," {
-                            focus_due = Some(Instant::now() + FOCUS_SETTLE);
-                        }
-                    }
-                    line.clear();
-                }
-                Ok(_) => {} // partial line; the rest follows
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                Err(_) => break,
-            }
-            let now = Instant::now();
-            if monitors_due.is_some_and(|due| now >= due) {
-                monitors_due = None;
-                if tx.unbounded_send(HyprEvent::Monitors).is_err() {
-                    return;
-                }
-            }
-            if focus_due.is_some_and(|due| now >= due) {
-                focus_due = None;
-                if let Some(focused) = game_focused() {
-                    if tx.unbounded_send(HyprEvent::Focus(focused)).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-        if tx.unbounded_send(HyprEvent::Monitors).is_err() {
-            return;
-        }
-        std::thread::sleep(MONITOR_POLL);
-    }
+fn watch_platform(tx: UnboundedSender<WmEvent>) {
+    platform::get().watch(&mut |event| match event {
+        platform::Event::OutputsChanged => tx.unbounded_send(WmEvent::Monitors).is_ok(),
+        platform::Event::FocusChanged => match game_focused() {
+            Some(focused) => tx.unbounded_send(WmEvent::Focus(focused)).is_ok(),
+            None => true,
+        },
+    });
 }
 
 /// The window the worker last captured (identifier as in
-/// `pick_window_for_region`), whether it had focus at the last check, and
+/// `window_for_region`), whether it had focus at the last check, and
 /// its dub cast key. Memory only; never logged.
 struct Captured {
     identifier: String,
@@ -5464,19 +5363,19 @@ struct Captured {
     /// Dub cast key (cast::game_key of class + initial title).
     game: String,
     /// Geometry as of the last stream open (whole-window screenshots).
-    win: capture_toplevel::HyprWindow,
+    win: platform::Window,
 }
 
 static CAPTURED: Mutex<Option<Captured>> = Mutex::new(None);
 
 /// Called by capture threads on each stream open. A newly captured window
-/// gets its current focus looked up (hyprctl), so leaving it can pause.
-fn remember_captured(win: &capture_toplevel::HyprWindow) {
+/// gets its current focus looked up (blocking), so leaving it can pause.
+fn remember_captured(win: &platform::Window) {
     if let Some(c) = lock(&CAPTURED).as_mut().filter(|c| c.identifier == win.identifier) {
         c.win = win.clone();
         return;
     }
-    let focused = autoregion::active_window().is_ok_and(|a| a.identifier == win.identifier);
+    let focused = platform::get().focused_window().is_ok_and(|a| a.identifier == win.identifier);
     let game = cast::game_key(&win.class, &win.initial_title);
     if dub::mode() != DubMode::Off {
         let mut bound = lock(&DUB_GAME);
@@ -5518,14 +5417,14 @@ static WATCH_FOCUS: AtomicBool = AtomicBool::new(false);
 /// follow_focus, after a focus change: Some(true) when the captured window
 /// is focused, Some(false) when it just lost focus to another window. None
 /// when that doesn't apply: off, not Active, nothing captured, no focused
-/// window, or focus moved between two other windows. Blocking (hyprctl):
-/// the event thread only.
+/// window, or focus moved between two other windows. Blocking (platform
+/// lookup): the event thread only.
 fn game_focused() -> Option<bool> {
     if !cfg().behavior.follow_focus || !WATCH_FOCUS.load(Ordering::Acquire) {
         return None;
     }
     let identifier = lock(&CAPTURED).as_ref()?.identifier.clone();
-    let active = autoregion::active_window().ok()?;
+    let active = platform::get().focused_window().ok()?;
     let focused = active.identifier == identifier;
     let mut captured = lock(&CAPTURED);
     // Re-captured (another window) meanwhile: its own state applies.
@@ -5534,32 +5433,10 @@ fn game_focused() -> Option<bool> {
     (focused || had_focus).then_some(focused)
 }
 
-/// Monitors holding a layer surface of ours (namespace + pid), or None
-/// (logged) if hyprctl failed. Blocking: helper threads only.
+/// Monitors holding a layer surface of ours, or None (logged) if the
+/// lookup failed. Blocking: helper threads only.
 fn query_layer_outputs() -> Option<Vec<String>> {
-    let run = || -> anyhow::Result<Vec<String>> {
-        let out = std::process::Command::new("hyprctl").args(["layers", "-j"]).output()?;
-        if !out.status.success() {
-            anyhow::bail!("hyprctl layers exit {}", out.status);
-        }
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-        let monitors = v.as_object().ok_or_else(|| anyhow::anyhow!("hyprctl layers: not an object"))?;
-        let pid = std::process::id() as u64;
-        let ours = |l: &serde_json::Value| {
-            l.get("namespace").and_then(|n| n.as_str()) == Some(NAMESPACE)
-                && l.get("pid").and_then(|p| p.as_u64()) == Some(pid)
-        };
-        Ok(monitors
-            .iter()
-            .filter(|(_, m)| {
-                m.get("levels").and_then(|l| l.as_object()).is_some_and(|levels| {
-                    levels.values().filter_map(|l| l.as_array()).flatten().any(ours)
-                })
-            })
-            .map(|(name, _)| name.clone())
-            .collect())
-    };
-    match run() {
+    match platform::get().overlay_outputs(NAMESPACE) {
         Ok(v) => Some(v),
         Err(e) => {
             eprintln!("translate: layer lookup failed: {e:#}");
@@ -5568,50 +5445,14 @@ fn query_layer_outputs() -> Option<Vec<String>> {
     }
 }
 
-/// Enabled monitors in global logical coords, or None (logged) if hyprctl
-/// failed. Blocking: helper threads only.
+/// Enabled monitors in global logical coords, or None (logged) if the
+/// lookup failed. Blocking: helper threads only.
 fn query_outputs() -> Option<Vec<Output>> {
-    match hyprctl_monitors() {
+    match platform::get().outputs() {
         Ok(list) => Some(list),
         Err(e) => {
             eprintln!("translate: monitor lookup failed: {e:#}");
             None
         }
     }
-}
-
-fn hyprctl_monitors() -> anyhow::Result<Vec<Output>> {
-    let out = std::process::Command::new("hyprctl").args(["monitors", "-j"]).output()?;
-    if !out.status.success() {
-        anyhow::bail!("hyprctl monitors exit {}", out.status);
-    }
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout)?;
-    let arr = v.as_array().ok_or_else(|| anyhow::anyhow!("hyprctl monitors: not an array"))?;
-    let mut outputs = Vec::new();
-    for m in arr {
-        let int = |k: &str| m.get(k).and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-        let name = m.get("name").and_then(|v| v.as_str()).unwrap_or_default();
-        if name.is_empty() || m.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
-            continue;
-        }
-        // width/height are the mode in pixels; layout coords are logical.
-        let scale = m.get("scale").and_then(|v| v.as_f64()).filter(|s| *s > 0.0).unwrap_or(1.0);
-        let mut w = (int("width") as f64 / scale).round() as i32;
-        let mut h = (int("height") as f64 / scale).round() as i32;
-        if int("transform") % 2 == 1 {
-            std::mem::swap(&mut w, &mut h); // rotated 90/270
-        }
-        if w <= 0 || h <= 0 {
-            continue;
-        }
-        outputs.push(Output {
-            name: name.to_string(),
-            x: int("x"),
-            y: int("y"),
-            w,
-            h,
-            focused: m.get("focused").and_then(|v| v.as_bool()).unwrap_or(false),
-        });
-    }
-    Ok(outputs)
 }

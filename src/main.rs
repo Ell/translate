@@ -17,6 +17,7 @@ mod ocr;
 mod ocr_en;
 mod ocr_meiki;
 mod overlay;
+mod platform;
 mod settings;
 mod shortcuts;
 mod translate;

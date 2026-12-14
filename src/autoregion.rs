@@ -7,7 +7,8 @@
 // text when nothing changed. OCR text stays in memory for one detection
 // only; logs and test-auto print counts, timings and rects.
 
-use crate::capture_toplevel::{self, CaptureStream, FrameEvent, HyprWindow};
+use crate::capture_toplevel::{CaptureStream, FrameEvent};
+use crate::platform::{self, Window};
 use crate::ocr::{self, Ocr, OcrBox};
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeMap;
@@ -61,12 +62,6 @@ const PARA_GAP: f32 = 2.5;
 /// Padding around the detected text, logical px.
 const PAD_LOGICAL: f32 = 10.0;
 
-/// The focused Hyprland window, with the same identifier convention and
-/// logical geometry as `capture_toplevel::pick_window_for_region`.
-pub fn active_window() -> Result<HyprWindow> {
-    capture_toplevel::focused_window()
-}
-
 /// Watch `win` for up to `budget` (less once one area clearly wins) and
 /// return the global logical rect of its main changing text area (the
 /// dialogue box, with an adjacent name plate), padded slightly. When no
@@ -74,7 +69,7 @@ pub fn active_window() -> Result<HyprWindow> {
 /// Japanese text was seen at all (or nothing was sampled). When
 /// `should_continue` goes false, answers from the samples so far.
 pub fn detect_dialogue_region(
-    win: &HyprWindow,
+    win: &Window,
     ocr: &dyn Ocr,
     budget: Duration,
     should_continue: &dyn Fn() -> bool,
@@ -132,8 +127,8 @@ pub fn debug_cli(args: &[String]) -> Result<()> {
     }
 
     let win = match at {
-        Some((x, y)) => capture_toplevel::pick_window_for_region(x, y, 1, 1)?,
-        None => active_window()?,
+        Some((x, y)) => platform::get().window_for_region(x, y, 1, 1)?,
+        None => platform::get().focused_window()?,
     };
     println!(
         "window @ {},{} {}x{} ({})",
@@ -252,7 +247,7 @@ struct Watch {
 /// until `budget` runs out, `should_continue` goes false, or one text
 /// area clearly wins.
 fn watch(
-    win: &HyprWindow,
+    win: &Window,
     ocr: &dyn Ocr,
     budget: Duration,
     should_continue: &dyn Fn() -> bool,
@@ -375,7 +370,7 @@ fn confident(clusters: &[Cluster]) -> bool {
 }
 
 /// Buffer-px rect → global logical rect, clamped to the window.
-fn to_global(win: &HyprWindow, r: Rect, (sx, sy): (f32, f32)) -> (i32, i32, u32, u32) {
+fn to_global(win: &Window, r: Rect, (sx, sy): (f32, f32)) -> (i32, i32, u32, u32) {
     let x0 = ((r.x0 as f32 / sx).floor() as i32).clamp(0, win.w);
     let y0 = ((r.y0 as f32 / sy).floor() as i32).clamp(0, win.h);
     let x1 = ((r.x1 as f32 / sx).ceil() as i32).clamp(x0, win.w);
