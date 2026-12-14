@@ -75,6 +75,7 @@ if [[ "$VARIANT" != cpu ]]; then
 fi
 
 cp README.md LICENSE "$STAGE/"
+cp -r docs "$STAGE/docs" # the README links to these
 cp packaging/translate.desktop packaging/translate-settings.desktop "$STAGE/"
 cp packaging/install-release.sh "$STAGE/install.sh"
 chmod +x "$STAGE/install.sh" "$STAGE/translate"
