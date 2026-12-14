@@ -38,7 +38,28 @@ off in every session until you switch it on.
 - For GPU inference: NVIDIA driver + CUDA toolkit (`nvcc` on PATH)
 - For Rust build: stable `cargo` (1.85+ for edition 2024)
 
-Optional speedup: cuDNN.
+OCR on the GPU additionally needs cuDNN 9 at run time (ONNX Runtime's
+CUDA provider loads it); without it OCR runs on the CPU.
+
+## Install from a release
+
+Release tarballs are built for x86-64 CPUs with AVX2 (Haswell / Zen and
+newer) and glibc 2.35+:
+
+| Tarball | For | Needs at run time |
+|---|---|---|
+| `translate-<version>-cpu-x86_64-linux.tar.gz` | any machine; fine for OCR-only use, slow for translation | nothing extra |
+| `translate-<version>-cuda-fa2-x86_64-linux.tar.gz` | NVIDIA RTX 30xx and newer | NVIDIA driver, the CUDA 13 runtime libraries, cuDNN 9 for GPU OCR |
+
+```sh
+tar -xzf translate-*-x86_64-linux.tar.gz
+cd translate-*-x86_64-linux
+./install.sh        # into ~/.local/bin, plus desktop entries
+```
+
+Other GPUs, other CUDA versions, or a build tuned to your CPU: build from
+source, below. `packaging/dist.sh cpu|cuda|cuda-fa2` makes the same
+tarballs locally.
 
 ## Build & install
 

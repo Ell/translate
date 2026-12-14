@@ -20,3 +20,7 @@ SCRATCH.md
 
 # local test video
 /example.mp4
+
+# release tarballs and CI cargo cache
+/dist
+/.ci-cargo

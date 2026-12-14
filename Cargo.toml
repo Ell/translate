@@ -2,6 +2,11 @@
 name = "translate"
 version = "0.1.0"
 edition = "2024"
+description = "Japanese game text overlay for Linux: local OCR and LLM translation, in place over the game"
+license = "MIT"
+repository = "https://github.com/Ell/translate"
+readme = "README.md"
+publish = false
 
 [dependencies]
 iced = { version = "0.14", features = ["canvas", "tokio"] }
