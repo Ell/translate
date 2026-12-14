@@ -12,6 +12,8 @@ futures = "0.3"
 wayland-client = "0.31"
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# X11 backend (src/platform/x11.rs). Same version as winit's copy.
+x11rb = { version = "0.13", features = ["composite", "randr"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 memmap2 = "0.9"
 nix = { version = "0.31", features = ["fs", "mman"] }

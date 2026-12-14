@@ -97,6 +97,8 @@ Dev tools:
   test-stream X,Y WxH [SECONDS]
                           print live capture-stream events for a region
   test-auto [SECONDS]     detect the focused window's dialogue region
+  test-platform [--at X,Y] [--shot X,Y WxH] [--watch SECONDS]
+                          print what the window-system backend reports
   test-audio [SECONDS] [WAV]
                           transcribe live game audio (or a WAV file)
   test-dub --send [--voice ID] TEXT...
@@ -600,7 +602,10 @@ fn run(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
             run_test_session()?;
         }
         "test-stream" => {
-            capture_toplevel::debug_stream_cli(&args[1..]).map_err(|e| format!("{e:#}"))?;
+            platform::debug_stream_cli(&args[1..]).map_err(|e| format!("{e:#}"))?;
+        }
+        "test-platform" => {
+            platform::debug_platform_cli(&args[1..]).map_err(|e| format!("{e:#}"))?;
         }
         "test-auto" => {
             autoregion::debug_cli(&args[1..]).map_err(|e| format!("{e:#}"))?;

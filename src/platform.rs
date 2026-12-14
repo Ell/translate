@@ -1,20 +1,33 @@
 // What the overlay asks the window manager / compositor: which windows
-// and monitors exist, which window has focus, and when either changes.
-// Everything compositor-specific sits behind `Platform`; the rest of the
-// crate only sees the types here.
+// and monitors exist, which window has focus, when either changes, and
+// the pixels of a window or screen region. Everything compositor-specific
+// sits behind `Platform`; the rest of the crate only sees the types here.
 //
-// Backends: Hyprland (hyprctl + its event socket). Screen capture and the
-// overlay surface itself are Wayland protocols (capture*.rs, overlay.rs)
-// and are not part of this interface.
+// Backends: Hyprland (hyprctl + its event socket, Wayland capture
+// protocols) and X11 (EWMH, RandR, Composite; any window manager). The
+// overlay surface itself is still layer-shell (overlay.rs).
 
 mod hyprland;
+mod x11;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow, bail};
+use image::RgbaImage;
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// Quiet time after a monitor event before reporting it (events come in
+/// bursts, and the backend's queries should reflect them by then).
+const MONITOR_SETTLE: Duration = Duration::from_millis(300);
+/// Debounce for focus changes (alt-tab passes through windows).
+const FOCUS_SETTLE: Duration = Duration::from_millis(150);
+/// How often a watcher wakes to check its deadlines.
+const EVENT_TICK: Duration = Duration::from_millis(50);
 
 /// A client window in global logical coords. `identifier` is the handle
-/// the capture backend opens it by (on Wayland: the ext-foreign-toplevel
-/// identifier); `class` and `initial_title` only key the per-game dub
-/// cast. Never log any of them (no Debug derive on purpose).
+/// the backend's capture opens it by (Wayland: the ext-foreign-toplevel
+/// identifier; X11: the window id); `class` and `initial_title` only key
+/// the per-game dub cast. Never log any of them (no Debug derive on
+/// purpose).
 #[derive(Clone)]
 pub struct Window {
     pub identifier: String,
@@ -24,6 +37,20 @@ pub struct Window {
     pub h: i32,
     pub class: String,
     pub initial_title: String,
+}
+
+impl Window {
+    /// Intersect a global logical region with this window, returning it
+    /// in window-local logical px, or None if they don't overlap.
+    pub fn local_rect(&self, x: i32, y: i32, w: u32, h: u32) -> Option<(u32, u32, u32, u32)> {
+        let x0 = x.max(self.x);
+        let y0 = y.max(self.y);
+        let x1 = (x + w as i32).min(self.x + self.w);
+        let y1 = (y + h as i32).min(self.y + self.h);
+        (x1 > x0 && y1 > y0).then(|| {
+            ((x0 - self.x) as u32, (y0 - self.y) as u32, (x1 - x0) as u32, (y1 - y0) as u32)
+        })
+    }
 }
 
 /// An enabled monitor in global logical coords.
@@ -47,9 +74,37 @@ pub enum Event {
     FocusChanged,
 }
 
+pub enum FrameEvent {
+    /// Crop pixels differ from the last reported crop (always the case for
+    /// the first frame). Buffer px.
+    Changed(RgbaImage),
+    /// No crop change within `max_wait`, or `should_continue` went false.
+    Unchanged,
+    /// Session stopped (window closed) or the window was resized; re-pick
+    /// and reopen.
+    Stopped,
+}
+
+/// A persistent capture of one window, cropped to a window-local rect.
+/// Open once, then call `next_event()` repeatedly.
+pub trait FrameStream {
+    /// Wait up to `max_wait` for the crop's pixels to change; frames whose
+    /// crop equals the last reported one are skipped.
+    fn next_event(&mut self, max_wait: Duration, should_continue: &dyn Fn() -> bool) -> Result<FrameEvent>;
+
+    /// Buffer px per window-logical px. Fixed for the stream's lifetime.
+    fn scale(&self) -> f32;
+
+    /// Frames received and time spent hashing + decoding (test-stream).
+    fn stats(&self) -> (u64, Duration);
+}
+
 /// All methods block (a backend may spawn a process or wait on a socket):
 /// call them from helper threads, never the UI thread.
 pub trait Platform: Send + Sync {
+    /// For logs and the dev tools.
+    fn name(&self) -> &'static str;
+
     /// The on-screen window the user sees in the global logical region
     /// `(x, y, w, h)`: visible, topmost, largest overlap.
     fn window_for_region(&self, x: i32, y: i32, w: u32, h: u32) -> Result<Window>;
@@ -69,11 +124,237 @@ pub trait Platform: Send + Sync {
     /// Bursts are debounced; while the event source is unavailable,
     /// `OutputsChanged` ticks at a slow poll instead.
     fn watch(&self, sink: &mut dyn FnMut(Event) -> bool);
+
+    /// Stream `win`'s own pixels (never the overlay drawn above it),
+    /// cropped to `local_rect` in window-logical px.
+    fn open_stream(&self, win: &Window, local_rect: (u32, u32, u32, u32)) -> Result<Box<dyn FrameStream>>;
+
+    /// One shot of the composited screen in a global logical region; the
+    /// fallback when a window can't be streamed. Buffer px.
+    fn capture_region(&self, x: i32, y: i32, w: u32, h: u32) -> Result<RgbaImage>;
 }
 
-/// The backend for this session. Only Hyprland exists so far: elsewhere
-/// its queries fail (callers already treat that as "unknown") and `watch`
-/// returns at once. Session detection goes here with the second backend.
+/// The backend for this session: X11 when there is an X display and no
+/// Wayland one, else Hyprland. On other Wayland compositors the Hyprland
+/// queries fail (callers already treat that as "unknown") and `watch`
+/// returns at once.
 pub fn get() -> &'static dyn Platform {
-    &hyprland::Hyprland
+    static PLATFORM: OnceLock<Box<dyn Platform>> = OnceLock::new();
+    PLATFORM
+        .get_or_init(|| {
+            let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+            if !set("WAYLAND_DISPLAY") && !set("HYPRLAND_INSTANCE_SIGNATURE") && set("DISPLAY") {
+                Box::new(x11::X11::new())
+            } else {
+                Box::new(hyprland::Hyprland)
+            }
+        })
+        .as_ref()
+}
+
+/// `translate test-stream X,Y WxH [seconds]`: pick the window under a
+/// global logical region, stream it and print one line per event. Prints
+/// geometry, sizes, timings and hashes only.
+pub fn debug_stream_cli(args: &[String]) -> Result<()> {
+    const USAGE: &str = "usage: translate test-stream X,Y WxH [seconds]";
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .skip_while(|a| *a == "test-stream")
+        .collect();
+    let [pos, size, rest @ ..] = args.as_slice() else { bail!(USAGE) };
+    let pair = |s: &str, sep: &[char]| -> Option<(String, String)> {
+        let (a, b) = s.split_once(sep)?;
+        Some((a.trim().to_string(), b.trim().to_string()))
+    };
+    let (gx, gy) = pair(pos, &[','])
+        .and_then(|(a, b)| Some((a.parse::<i32>().ok()?, b.parse::<i32>().ok()?)))
+        .ok_or_else(|| anyhow!(USAGE))?;
+    let (gw, gh) = pair(size, &['x', 'X'])
+        .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
+        .ok_or_else(|| anyhow!(USAGE))?;
+    let secs: f64 = match rest.first() {
+        Some(s) => s
+            .parse()
+            .ok()
+            .filter(|v: &f64| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| anyhow!(USAGE))?,
+        None => 10.0,
+    };
+
+    let win = get().window_for_region(gx, gy, gw, gh)?;
+    let local = win
+        .local_rect(gx, gy, gw, gh)
+        .ok_or_else(|| anyhow!("region doesn't overlap the picked window"))?;
+    println!(
+        "window @ {},{} {}x{}; local rect {},{} {}x{}",
+        win.x, win.y, win.w, win.h, local.0, local.1, local.2, local.3
+    );
+    let t_open = Instant::now();
+    let mut stream = get().open_stream(&win, local)?;
+    println!(
+        "open {:.1} ms; scale {:.3}",
+        t_open.elapsed().as_secs_f64() * 1e3,
+        stream.scale()
+    );
+
+    let start = Instant::now();
+    let end = start + Duration::from_secs_f64(secs);
+    let mut last = start;
+    let mut last_frames = 0;
+    let (mut changed, mut unchanged) = (0u32, 0u32);
+    loop {
+        let ev = stream.next_event(Duration::from_secs(1), &|| Instant::now() < end)?;
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f64() * 1e3;
+        let frames = stream.stats().0 - last_frames;
+        last = now;
+        last_frames = stream.stats().0;
+        match ev {
+            FrameEvent::Changed(img) => {
+                changed += 1;
+                let hash = xxhash_rust::xxh3::xxh3_64(img.as_raw());
+                println!(
+                    "changed   crop={}x{} dt={dt:.1}ms frames={frames} hash={hash:016x}",
+                    img.width(),
+                    img.height()
+                );
+            }
+            FrameEvent::Unchanged => {
+                unchanged += 1;
+                println!("unchanged dt={dt:.1}ms frames={frames}");
+            }
+            FrameEvent::Stopped => {
+                println!("stopped   dt={dt:.1}ms (window closed or resized)");
+                break;
+            }
+        }
+        if now >= end {
+            break;
+        }
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let (frames, process_time) = stream.stats();
+    println!(
+        "{changed} changed, {unchanged} unchanged; {frames} frames in {elapsed:.1}s \
+         ({:.1} fps), {:.3} ms/frame hash+decode",
+        frames as f64 / elapsed,
+        process_time.as_secs_f64() * 1e3 / frames.max(1) as f64
+    );
+    Ok(())
+}
+
+/// `translate test-platform [--at X,Y] [--shot X,Y WxH] [--watch SECONDS]`:
+/// what the backend reports. Prints the backend name, monitors, and the
+/// geometry of the focused window (and of the window under X,Y); with
+/// --shot, the size and hash of a screen-region capture; with --watch, one
+/// line per event. No classes, titles, ids or pixels.
+pub fn debug_platform_cli(args: &[String]) -> Result<()> {
+    const USAGE: &str = "usage: translate test-platform [--at X,Y] [--shot X,Y WxH] [--watch SECONDS]";
+    let mut at: Option<(i32, i32)> = None;
+    let mut shot: Option<(i32, i32, u32, u32)> = None;
+    let mut watch: Option<f64> = None;
+    let mut rest = args.iter().map(String::as_str).skip_while(|a| *a == "test-platform");
+    while let Some(a) = rest.next() {
+        match a {
+            "--at" => {
+                let (x, y) = rest.next().and_then(|v| v.split_once(',')).ok_or_else(|| anyhow!(USAGE))?;
+                at = Some((x.trim().parse().map_err(|_| anyhow!(USAGE))?, y.trim().parse().map_err(|_| anyhow!(USAGE))?));
+            }
+            "--shot" => {
+                let (x, y) = rest.next().and_then(|v| v.split_once(',')).ok_or_else(|| anyhow!(USAGE))?;
+                let (w, h) = rest.next().and_then(|v| v.split_once(['x', 'X'])).ok_or_else(|| anyhow!(USAGE))?;
+                let int = |v: &str| v.trim().parse::<i32>().map_err(|_| anyhow!(USAGE));
+                let size = |v: &str| v.trim().parse::<u32>().map_err(|_| anyhow!(USAGE));
+                shot = Some((int(x)?, int(y)?, size(w)?, size(h)?));
+            }
+            "--watch" => {
+                let secs: f64 = rest.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!(USAGE))?;
+                if !secs.is_finite() || secs <= 0.0 {
+                    bail!(USAGE);
+                }
+                watch = Some(secs);
+            }
+            _ => bail!(USAGE),
+        }
+    }
+    let p = get();
+    println!("backend {}", p.name());
+    match p.outputs() {
+        Ok(list) => {
+            for o in list {
+                let focused = if o.focused { " focused" } else { "" };
+                println!("output {} @ {},{} {}x{}{focused}", o.name, o.x, o.y, o.w, o.h);
+            }
+        }
+        Err(e) => println!("outputs: error: {e:#}"),
+    }
+    let geometry = |w: &Window| format!("@ {},{} {}x{}", w.x, w.y, w.w, w.h);
+    match p.focused_window() {
+        Ok(w) => println!("focused window {}", geometry(&w)),
+        Err(e) => println!("focused window: {e:#}"),
+    }
+    if let Some((x, y)) = at {
+        match p.window_for_region(x, y, 1, 1) {
+            Ok(w) => println!("window under {x},{y} {}", geometry(&w)),
+            Err(e) => println!("window under {x},{y}: {e:#}"),
+        }
+    }
+    if let Some((x, y, w, h)) = shot {
+        match p.capture_region(x, y, w, h) {
+            Ok(img) => {
+                let hash = xxhash_rust::xxh3::xxh3_64(img.as_raw());
+                println!("shot {x},{y} {w}x{h}: {}x{} hash={hash:016x}", img.width(), img.height());
+            }
+            Err(e) => println!("shot {x},{y} {w}x{h}: {e:#}"),
+        }
+    }
+    if let Some(secs) = watch {
+        let start = Instant::now();
+        let end = start + Duration::from_secs_f64(secs);
+        // The sink only runs when an event arrives, so the deadline is
+        // enforced from a second thread.
+        let (tx, rx) = std::sync::mpsc::channel::<Event>();
+        std::thread::spawn(move || {
+            get().watch(&mut |event| tx.send(event).is_ok());
+        });
+        loop {
+            let now = Instant::now();
+            if now >= end {
+                break;
+            }
+            match rx.recv_timeout(end - now) {
+                Ok(event) => println!("{:7.2}s {event:?}", start.elapsed().as_secs_f64()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    println!("watch ended (nothing to watch on this backend)");
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_rect_clips_to_the_window() {
+        let win = Window {
+            identifier: String::new(),
+            x: 100,
+            y: 50,
+            w: 800,
+            h: 600,
+            class: String::new(),
+            initial_title: String::new(),
+        };
+        assert_eq!(win.local_rect(100, 50, 800, 600), Some((0, 0, 800, 600)));
+        assert_eq!(win.local_rect(0, 0, 300, 200), Some((0, 0, 200, 150)));
+        assert_eq!(win.local_rect(850, 600, 500, 500), Some((750, 550, 50, 50)));
+        assert_eq!(win.local_rect(900, 0, 10, 10), None);
+        assert_eq!(win.local_rect(0, 0, 100, 50), None);
+    }
 }

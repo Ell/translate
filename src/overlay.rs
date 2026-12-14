@@ -30,7 +30,7 @@
 
 use crate::dub::{self, DubMode};
 use crate::platform::{self, Output};
-use crate::{audio, autoregion, capture, capture_toplevel, cast, config, decide, identity, ipc, ocr, translate, tray};
+use crate::{audio, autoregion, cast, config, decide, identity, ipc, ocr, translate, tray};
 use arc_swap::ArcSwap;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use iced::event::Status;
@@ -2618,7 +2618,7 @@ fn worker_main(generation: u64, global: Rect) {
             Ok((mut stream, win, offset)) => {
                 ever_opened = true;
                 let opened_at = Instant::now();
-                let end = pump(&mut stream, generation, global, &win, offset);
+                let end = pump(stream.as_mut(), generation, global, &win, offset);
                 drop(stream);
                 match end {
                     Ok(PumpEnd::Cancelled) => return,
@@ -2681,13 +2681,13 @@ fn worker_main(generation: u64, global: Rect) {
 /// the crop sits inside the overlay.
 fn open_stream(
     global: Rect,
-) -> anyhow::Result<(capture_toplevel::CaptureStream, platform::Window, (u32, u32))> {
+) -> anyhow::Result<(Box<dyn platform::FrameStream>, platform::Window, (u32, u32))> {
     let (gx, gy, gw, gh) = global;
     let win = platform::get().window_for_region(gx, gy, gw, gh)?;
     let (local, offset) = window_local_rect(global, &win)
         .ok_or_else(|| anyhow::anyhow!("region doesn't overlap the window"))?;
     // Same window snapshot for the local rect and the scale.
-    let stream = capture_toplevel::CaptureStream::open_with_window(&win, local)?;
+    let stream = platform::get().open_stream(&win, local)?;
     remember_captured(&win);
     let (lx, ly, lw, lh) = local;
     eprintln!(
@@ -2710,13 +2710,13 @@ enum PumpEnd {
 /// been pending for MAX_PENDING. While idle, re-picks the window every
 /// REPICK_EVERY: the stream can't see the window move or resize.
 fn pump(
-    stream: &mut capture_toplevel::CaptureStream,
+    stream: &mut dyn platform::FrameStream,
     generation: u64,
     global: Rect,
     win: &platform::Window,
     offset: (u32, u32),
 ) -> anyhow::Result<PumpEnd> {
-    use capture_toplevel::FrameEvent;
+    use platform::FrameEvent;
     let live = || gen_is_current(generation);
     let mut pending: Option<(image::RgbaImage, Instant)> = None;
     // A frame whose OCR found no text, to check once more if it stays put.
@@ -2884,7 +2884,7 @@ fn run_capture(generation: u64, global: Rect) -> anyhow::Result<()> {
         Err(e) => {
             eprintln!("translate: per-window capture failed ({e:#}); falling back to wlr-screencopy");
             let (x, y, w, h) = global;
-            let img = capture::capture_region(x, y, w, h)?;
+            let img = platform::get().capture_region(x, y, w, h)?;
             let scale = img.width() as f32 / w as f32;
             (img, RenderMap::new((0, 0), scale, w))
         }
@@ -2901,14 +2901,14 @@ fn capture_via_toplevel(global: Rect) -> anyhow::Result<(image::RgbaImage, Rende
         .ok_or_else(|| anyhow::anyhow!("region doesn't overlap the window"))?;
     // A one-frame stream, so the scale comes from the same window
     // snapshot as `local`.
-    let mut stream = capture_toplevel::CaptureStream::open_with_window(&win, local)?;
+    let mut stream = platform::get().open_stream(&win, local)?;
     remember_captured(&win);
     match stream.next_event(Duration::from_secs(2), &|| true)? {
-        capture_toplevel::FrameEvent::Changed(img) => {
+        platform::FrameEvent::Changed(img) => {
             Ok((img, RenderMap::new(offset, stream.scale(), global.2)))
         }
-        capture_toplevel::FrameEvent::Unchanged => anyhow::bail!("timed out waiting for a frame"),
-        capture_toplevel::FrameEvent::Stopped => anyhow::bail!("capture session stopped"),
+        platform::FrameEvent::Unchanged => anyhow::bail!("timed out waiting for a frame"),
+        platform::FrameEvent::Stopped => anyhow::bail!("capture session stopped"),
     }
 }
 
@@ -5101,9 +5101,9 @@ fn line_emotion(line: &ScreenLine, deadline: Instant) -> Option<String> {
 /// One frame of the whole window (buffer px). Blocking.
 fn capture_window(win: &platform::Window) -> anyhow::Result<image::RgbaImage> {
     let rect = (0, 0, win.w.max(1) as u32, win.h.max(1) as u32);
-    let mut stream = capture_toplevel::CaptureStream::open_with_window(win, rect)?;
+    let mut stream = platform::get().open_stream(win, rect)?;
     match stream.next_event(Duration::from_secs(1), &|| true)? {
-        capture_toplevel::FrameEvent::Changed(img) => Ok(img),
+        platform::FrameEvent::Changed(img) => Ok(img),
         _ => anyhow::bail!("no frame"),
     }
 }

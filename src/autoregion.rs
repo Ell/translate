@@ -7,8 +7,7 @@
 // text when nothing changed. OCR text stays in memory for one detection
 // only; logs and test-auto print counts, timings and rects.
 
-use crate::capture_toplevel::{CaptureStream, FrameEvent};
-use crate::platform::{self, Window};
+use crate::platform::{self, FrameEvent, Window};
 use crate::ocr::{self, Ocr, OcrBox};
 use anyhow::{Result, anyhow, bail};
 use std::collections::BTreeMap;
@@ -258,7 +257,7 @@ fn watch(
     if win.w <= 0 || win.h <= 0 {
         bail!("window has no size");
     }
-    let mut stream = CaptureStream::open_with_window(win, (0, 0, win.w as u32, win.h as u32))?;
+    let mut stream = platform::get().open_stream(win, (0, 0, win.w as u32, win.h as u32))?;
     let open = start.elapsed();
     let mut tracker: Option<Tracker> = None;
     let mut ocr_total = Duration::ZERO;

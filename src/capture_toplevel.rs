@@ -8,7 +8,7 @@
 // from ext-foreign-toplevel-list-v1.
 
 use crate::capture::{decode_rect, make_shm, pick_shm_format, pump};
-use crate::platform::{self, Window};
+use crate::platform::{FrameEvent, FrameStream, Window};
 use anyhow::{Result, anyhow, bail};
 use image::RgbaImage;
 use std::os::fd::{AsFd, OwnedFd};
@@ -42,24 +42,6 @@ const FRAME_INTERVAL: Duration = Duration::from_micros(66_667);
 const POLL_SLICE: Duration = Duration::from_millis(100);
 /// Consecutive buffer_constraints failures tolerated before giving up.
 const MAX_CONSTRAINT_RETRIES: u32 = 10;
-
-/// Intersect a global logical region with `win`, returning it in
-/// window-local logical px, or None if they don't overlap.
-pub fn window_local_rect(
-    win: &Window,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    let x0 = x.max(win.x);
-    let y0 = y.max(win.y);
-    let x1 = (x + w as i32).min(win.x + win.w);
-    let y1 = (y + h as i32).min(win.y + win.h);
-    (x1 > x0 && y1 > y0).then(|| {
-        ((x0 - win.x) as u32, (y0 - win.y) as u32, (x1 - x0) as u32, (y1 - y0) as u32)
-    })
-}
 
 struct ToplevelEntry {
     handle: ExtForeignToplevelHandleV1,
@@ -289,17 +271,6 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for State {
             _ => {}
         }
     }
-}
-
-pub enum FrameEvent {
-    /// Crop pixels differ from the last reported crop (always the case for
-    /// the first frame and after `update_local_rect`). Buffer px.
-    Changed(RgbaImage),
-    /// No crop change within `max_wait`, or `should_continue` went false.
-    Unchanged,
-    /// Session stopped (window closed) or the window was resized; re-pick
-    /// and reopen.
-    Stopped,
 }
 
 /// shm buffer the compositor copies frames into.
@@ -682,93 +653,16 @@ impl Drop for CaptureStream {
     }
 }
 
-/// `translate test-stream X,Y WxH [seconds]`: pick the window under a
-/// global logical region, stream it and print one line per event. Prints
-/// geometry, sizes, timings and hashes only.
-pub fn debug_stream_cli(args: &[String]) -> Result<()> {
-    const USAGE: &str = "usage: translate test-stream X,Y WxH [seconds]";
-    let args: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .skip_while(|a| *a == "test-stream")
-        .collect();
-    let [pos, size, rest @ ..] = args.as_slice() else { bail!(USAGE) };
-    let pair = |s: &str, sep: &[char]| -> Option<(String, String)> {
-        let (a, b) = s.split_once(sep)?;
-        Some((a.trim().to_string(), b.trim().to_string()))
-    };
-    let (gx, gy) = pair(pos, &[','])
-        .and_then(|(a, b)| Some((a.parse::<i32>().ok()?, b.parse::<i32>().ok()?)))
-        .ok_or_else(|| anyhow!(USAGE))?;
-    let (gw, gh) = pair(size, &['x', 'X'])
-        .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
-        .ok_or_else(|| anyhow!(USAGE))?;
-    let secs: f64 = match rest.first() {
-        Some(s) => s
-            .parse()
-            .ok()
-            .filter(|v: &f64| v.is_finite() && *v > 0.0)
-            .ok_or_else(|| anyhow!(USAGE))?,
-        None => 10.0,
-    };
-
-    let win = platform::get().window_for_region(gx, gy, gw, gh)?;
-    let local = window_local_rect(&win, gx, gy, gw, gh)
-        .ok_or_else(|| anyhow!("region doesn't overlap the picked window"))?;
-    println!(
-        "window @ {},{} {}x{}; local rect {},{} {}x{}",
-        win.x, win.y, win.w, win.h, local.0, local.1, local.2, local.3
-    );
-    let t_open = Instant::now();
-    let mut stream = CaptureStream::open_with_window(&win, local)?;
-    println!(
-        "open {:.1} ms; scale {:.3}",
-        t_open.elapsed().as_secs_f64() * 1e3,
-        stream.scale()
-    );
-
-    let start = Instant::now();
-    let end = start + Duration::from_secs_f64(secs);
-    let mut last = start;
-    let mut last_frames = 0;
-    let (mut changed, mut unchanged) = (0u32, 0u32);
-    loop {
-        let ev = stream.next_event(Duration::from_secs(1), &|| Instant::now() < end)?;
-        let now = Instant::now();
-        let dt = (now - last).as_secs_f64() * 1e3;
-        let frames = stream.frames_seen - last_frames;
-        last = now;
-        last_frames = stream.frames_seen;
-        match ev {
-            FrameEvent::Changed(img) => {
-                changed += 1;
-                let hash = xxhash_rust::xxh3::xxh3_64(img.as_raw());
-                println!(
-                    "changed   crop={}x{} dt={dt:.1}ms frames={frames} hash={hash:016x}",
-                    img.width(),
-                    img.height()
-                );
-            }
-            FrameEvent::Unchanged => {
-                unchanged += 1;
-                println!("unchanged dt={dt:.1}ms frames={frames}");
-            }
-            FrameEvent::Stopped => {
-                println!("stopped   dt={dt:.1}ms (window closed or resized)");
-                break;
-            }
-        }
-        if now >= end {
-            break;
-        }
+impl FrameStream for CaptureStream {
+    fn next_event(&mut self, max_wait: Duration, should_continue: &dyn Fn() -> bool) -> Result<FrameEvent> {
+        CaptureStream::next_event(self, max_wait, should_continue)
     }
-    let elapsed = start.elapsed().as_secs_f64();
-    let frames = stream.frames_seen;
-    println!(
-        "{changed} changed, {unchanged} unchanged; {frames} frames in {elapsed:.1}s \
-         ({:.1} fps), {:.3} ms/frame hash+decode",
-        frames as f64 / elapsed,
-        stream.process_time.as_secs_f64() * 1e3 / frames.max(1) as f64
-    );
-    Ok(())
+
+    fn scale(&self) -> f32 {
+        CaptureStream::scale(self)
+    }
+
+    fn stats(&self) -> (u64, Duration) {
+        (self.frames_seen, self.process_time)
+    }
 }

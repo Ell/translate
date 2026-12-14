@@ -1,25 +1,21 @@
 // Hyprland: `hyprctl -j` for queries, the event socket (.socket2.sock)
-// for changes.
+// for changes, the Wayland capture protocols for pixels.
 
-use super::{Event, Output, Platform, Window};
-use crate::ipc;
+use super::{EVENT_TICK, Event, FOCUS_SETTLE, FrameStream, MONITOR_SETTLE, Output, Platform, Window};
+use crate::{capture, capture_toplevel, ipc};
 use anyhow::{Result, anyhow, bail};
 use std::time::{Duration, Instant};
 
 /// Fallback re-check interval when Hyprland's event socket is unavailable.
 const MONITOR_POLL: Duration = Duration::from_secs(5);
-/// Quiet time after a monitor event before re-checking (events come in
-/// bursts, and hyprctl should reflect them by then).
-const MONITOR_SETTLE: Duration = Duration::from_millis(300);
-
-/// Debounce for focus changes (alt-tab passes through windows).
-const FOCUS_SETTLE: Duration = Duration::from_millis(150);
-/// Read timeout of the event socket: how often deadlines are checked.
-const EVENT_TICK: Duration = Duration::from_millis(50);
 
 pub struct Hyprland;
 
 impl Platform for Hyprland {
+    fn name(&self) -> &'static str {
+        "hyprland"
+    }
+
     /// Hidden/unmapped windows and windows on workspaces not currently
     /// shown are skipped; the topmost (fullscreen > floating > tiled)
     /// substantially overlapping window wins, then overlap, then recent
@@ -219,6 +215,16 @@ impl Platform for Hyprland {
             }
             std::thread::sleep(MONITOR_POLL);
         }
+    }
+
+    /// ext-image-copy-capture on the toplevel `win.identifier` names.
+    fn open_stream(&self, win: &Window, local_rect: (u32, u32, u32, u32)) -> Result<Box<dyn FrameStream>> {
+        Ok(Box::new(capture_toplevel::CaptureStream::open_with_window(win, local_rect)?))
+    }
+
+    /// wlr-screencopy of the output(s) under the region.
+    fn capture_region(&self, x: i32, y: i32, w: u32, h: u32) -> Result<image::RgbaImage> {
+        capture::capture_region(x, y, w, h)
     }
 }
 
