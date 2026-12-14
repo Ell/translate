@@ -109,6 +109,10 @@ pub struct Ocr {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Translation {
+    /// false = OCR only: the boxes show the text as read, nothing is
+    /// translated and the LLM isn't loaded. `translate translation
+    /// on|off` switches it for the running daemon.
+    pub enabled: bool,
     /// Path to the LLM GGUF (Qwen3, shisa, ...).
     pub model_path: String,
     /// Per-request cap; the actual limit scales with the JP input length.
@@ -279,6 +283,7 @@ pub struct Audio {
 impl Default for Translation {
     fn default() -> Self {
         Self {
+            enabled: true,
             model_path: String::new(),
             max_tokens: 1024,
         }

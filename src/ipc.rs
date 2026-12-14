@@ -43,6 +43,9 @@ pub enum IpcCommand {
     /// Hide the translations (source text visible) while the pipeline
     /// keeps running. None = toggle.
     Peek(Option<bool>),
+    /// Translate what is read, or (false) only show it as read. None =
+    /// toggle. Until the config is next loaded.
+    Translation(Option<bool>),
     /// Query: copy the shown source / translated text to the clipboard.
     CopySource,
     CopyTranslation,
@@ -81,6 +84,9 @@ impl IpcCommand {
             ("peek", None | Some("toggle")) => Self::Peek(None),
             ("peek", Some("on")) => Self::Peek(Some(true)),
             ("peek", Some("off")) => Self::Peek(Some(false)),
+            ("translation", None | Some("toggle")) => Self::Translation(None),
+            ("translation", Some("on")) => Self::Translation(Some(true)),
+            ("translation", Some("off")) => Self::Translation(Some(false)),
             ("copy-jp", None) => Self::CopySource,
             ("copy-en", None) => Self::CopyTranslation,
             ("status", None | Some("--json")) => Self::Status,
@@ -114,6 +120,9 @@ impl IpcCommand {
             Self::Peek(None) => "peek".into(),
             Self::Peek(Some(true)) => "peek on".into(),
             Self::Peek(Some(false)) => "peek off".into(),
+            Self::Translation(None) => "translation".into(),
+            Self::Translation(Some(true)) => "translation on".into(),
+            Self::Translation(Some(false)) => "translation off".into(),
             Self::CopySource => "copy-jp".into(),
             Self::CopyTranslation => "copy-en".into(),
             Self::Status => "status".into(),

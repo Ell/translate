@@ -21,9 +21,10 @@ use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::randr::{self, ConnectionExt as _};
 use x11rb::protocol::shape::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    Atom, AtomEnum, ChangeWindowAttributesAux, ClipOrdering, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
+    CreateWindowAux,
     EventMask, GrabMode, GrabStatus, ImageFormat, ImageOrder, MapState, PropMode, Rectangle, SELECTION_NOTIFY_EVENT,
-    SelectionNotifyEvent, StackMode, WindowClass,
+    SelectionNotifyEvent, StackMode, VisualClass, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -234,7 +235,8 @@ impl Platform for X11 {
     }
 
     /// A built-in rubber band: press, drag, release. Any other button or
-    /// any key cancels, as does a drag smaller than SELECT_MIN px.
+    /// any key cancels (under XWayland keys only while an X11 window has
+    /// focus), as does a drag smaller than SELECT_MIN px.
     fn select_region(&self) -> Result<Option<String>> {
         let s = Session::open()?;
         let conn = &s.conn;
@@ -244,6 +246,42 @@ impl Platform for X11 {
         check(conn.open_font(font, b"cursor"))?;
         check(conn.create_glyph_cursor(cursor, font, font, 34, 35, 0, 0, 0, 0xFFFF, 0xFFFF, 0xFFFF))?;
         let mask = EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION;
+        // XWayland only hears about the pointer while it is over an X11
+        // window, so the whole screen gets one for the selection: see-
+        // through (a 32-bit window left unpainted), above everything.
+        if reply(conn.query_extension(b"XWAYLAND")).is_ok_and(|r| r.present) {
+            let screen = &conn.setup().roots[s.screen];
+            let argb = screen
+                .allowed_depths
+                .iter()
+                .filter(|d| d.depth == 32)
+                .flat_map(|d| d.visuals.iter())
+                .find(|v| v.class == VisualClass::TRUE_COLOR)
+                .ok_or_else(|| anyhow!("the X server has no 32-bit visual"))?;
+            let (colormap, cover) = (id()?, id()?);
+            check(conn.create_colormap(ColormapAlloc::NONE, colormap, s.root, argb.visual_id))?;
+            let aux = CreateWindowAux::new()
+                .override_redirect(1)
+                .background_pixel(0)
+                .border_pixel(0)
+                .colormap(colormap)
+                .event_mask(mask)
+                .cursor(cursor);
+            check(conn.create_window(
+                32,
+                cover,
+                s.root,
+                0,
+                0,
+                s.root_w.max(1) as u16,
+                s.root_h.max(1) as u16,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                argb.visual_id,
+                &aux,
+            ))?;
+            check(conn.map_window(cover))?;
+        }
         let grab = reply(conn.grab_pointer(
             false,
             s.root,
@@ -479,6 +517,31 @@ pub fn raise(window: u32) {
     });
 }
 
+/// What puts this display's windows on the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compositing {
+    /// The X server alone: no window is see-through.
+    None,
+    /// A compositing manager (picom, KWin, Mutter, xfwm4, ...).
+    Manager,
+    /// A Wayland compositor: this is XWayland.
+    Xwayland,
+}
+
+/// Ask the server (a compositing manager can come and go, so this is not
+/// cached). Anything that fails counts as `None`.
+pub fn compositing() -> Compositing {
+    let Ok(s) = Session::open() else { return Compositing::None };
+    if reply(s.conn.query_extension(b"XWAYLAND")).is_ok_and(|r| r.present) {
+        return Compositing::Xwayland;
+    }
+    // ICCCM: a compositing manager owns _NET_WM_CM_S<screen>.
+    let owned = reply(s.conn.intern_atom(false, format!("_NET_WM_CM_S{}", s.screen).as_bytes()))
+        .and_then(|atom| reply(s.conn.get_selection_owner(atom.atom)))
+        .is_ok_and(|owner| owner.owner != x11rb::NONE);
+    if owned { Compositing::Manager } else { Compositing::None }
+}
+
 /// The pointer in screen px. One round trip on the overlay connection
 /// (the UI thread asks while a drag is in progress).
 pub fn pointer() -> Option<(i32, i32)> {
@@ -661,8 +724,11 @@ impl Session {
 struct Stream {
     conn: RustConnection,
     win: u32,
+    /// Id for the window's pixmap, named afresh for every frame: under
+    /// XWayland each presented frame is a new pixmap, and one named
+    /// earlier keeps showing the old frame.
     pixmap: u32,
-    /// Window size the pixmap was named at; a resize invalidates it.
+    /// Window size at open; a resize ends the stream.
     size: (u16, u16),
     /// Crop in window px (= logical px: X has no per-window scale).
     rect: (u32, u32, u32, u32),
@@ -696,6 +762,7 @@ impl Stream {
         check(conn.composite_redirect_window(id, composite::Redirect::AUTOMATIC))?;
         let pixmap = conn.generate_id().map_err(|_| anyhow!("X id allocation failed"))?;
         check(conn.composite_name_window_pixmap(id, pixmap))?;
+        check(conn.free_pixmap(pixmap))?;
         eprintln!("translate: x11: stream open buffer={ww}x{wh} scale=1.000");
         Ok(Self {
             conn,
@@ -710,17 +777,20 @@ impl Stream {
         })
     }
 
-    /// The crop's current bytes (BGRX), or None when the pixmap no longer
-    /// shows the window: closed, unmapped or resized.
+    /// The crop's current bytes (BGRX), or None when the window can't be
+    /// read as opened: closed, unmapped or resized.
     fn fetch(&mut self) -> Result<Option<Vec<u8>>> {
         let (x, y, w, h) = self.rect;
         // Pipelined: one round trip.
         let geometry = self.conn.get_geometry(self.win).map_err(connection)?;
         let attrs = self.conn.get_window_attributes(self.win).map_err(connection)?;
+        // A failed naming (window gone or unmapped) shows as a failed read.
+        self.conn.composite_name_window_pixmap(self.win, self.pixmap).map_err(connection)?.ignore_error();
         let image = self
             .conn
             .get_image(ImageFormat::Z_PIXMAP, self.pixmap, x as i16, y as i16, w as u16, h as u16, !0)
             .map_err(connection)?;
+        self.conn.free_pixmap(self.pixmap).map_err(connection)?.ignore_error();
         let (geometry, attrs, image) = (geometry.reply(), attrs.reply(), image.reply());
         for failed in [geometry.as_ref().err(), attrs.as_ref().err(), image.as_ref().err()].into_iter().flatten() {
             if let ReplyError::ConnectionError(e) = failed {
@@ -780,7 +850,6 @@ impl FrameStream for Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let _ = self.conn.free_pixmap(self.pixmap);
         let _ = self.conn.composite_unredirect_window(self.win, composite::Redirect::AUTOMATIC);
         let _ = self.conn.flush();
     }

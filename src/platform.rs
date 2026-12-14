@@ -3,12 +3,16 @@
 // the pixels of a window or screen region. Everything compositor-specific
 // sits behind `Platform`; the rest of the crate only sees the types here.
 //
-// Backends: Hyprland (hyprctl + its event socket, Wayland capture
-// protocols) and X11 (EWMH, RandR, Composite; any window manager). The
-// overlay surface is overlay.rs's: layer-shell, or an X11 window shaped
-// through `x11::set_shape`.
+// Backends: Hyprland (hyprctl + its event socket), Sway (its IPC socket),
+// any other wlroots-style compositor (no window list), all three with the
+// Wayland capture protocols for pixels; and X11 (EWMH, RandR, Composite;
+// any window manager, or XWayland inside a Wayland session). `choose`
+// says which one a session gets. The overlay surface is overlay.rs's:
+// layer-shell, or an X11 window shaped through `x11::set_shape`.
 
 mod hyprland;
+mod sway;
+mod wayland;
 pub mod x11;
 
 use anyhow::{Result, anyhow, bail};
@@ -143,19 +147,93 @@ pub trait Platform: Send + Sync {
     fn copy_sensitive(&self, text: &str) -> Result<()>;
 }
 
-/// The backend for this session: X11 when there is an X display and no
-/// Wayland one, else Hyprland. On other Wayland compositors the Hyprland
-/// queries fail (callers already treat that as "unknown") and `watch`
-/// returns at once.
+/// The backends, by the name `TRANSLATE_BACKEND` and the logs use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Hyprland,
+    Sway,
+    Wayland,
+    X11,
+}
+
+impl Backend {
+    fn parse(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "hyprland" => Self::Hyprland,
+            "sway" => Self::Sway,
+            "wayland" | "wlroots" => Self::Wayland,
+            "x11" | "xwayland" => Self::X11,
+            _ => return None,
+        })
+    }
+}
+
+/// What the generic backend needs from a Wayland compositor: a layer
+/// surface to draw on and screencopy to read the screen. (Per-window
+/// capture alone is no use without knowing where the windows are.)
+fn can_overlay(interfaces: &[String]) -> bool {
+    let has = |name: &str| interfaces.iter().any(|i| i == name);
+    has("zwlr_layer_shell_v1") && has("zwlr_screencopy_manager_v1")
+}
+
+/// Pick the backend for a session from its environment. `interfaces` is
+/// asked (at most once) for the Wayland compositor's protocol list. The
+/// second value is a note worth logging, if any.
+///
+/// `TRANSLATE_BACKEND` overrides everything. Otherwise: Hyprland and Sway
+/// by their own env vars; X11 without a Wayland display; on Wayland, any
+/// compositor with layer-shell and screencopy; and on one without them
+/// (GNOME, KDE, COSMIC), X11 through XWayland when there is an X
+/// display, which works for games that are X11 clients themselves.
+fn choose(
+    env: &dyn Fn(&str) -> Option<String>,
+    interfaces: &dyn Fn() -> Option<Vec<String>>,
+) -> (Backend, Option<String>) {
+    let set = |key: &str| env(key).is_some_and(|v| !v.is_empty());
+    let mut note = None;
+    if let Some(name) = env("TRANSLATE_BACKEND").filter(|v| !v.is_empty()) {
+        match Backend::parse(&name) {
+            Some(backend) => return (backend, None),
+            None => note = Some("TRANSLATE_BACKEND is not one of hyprland, sway, wayland, x11; ignoring it".to_string()),
+        }
+    }
+    let backend = if set("HYPRLAND_INSTANCE_SIGNATURE") {
+        Backend::Hyprland
+    } else if !set("WAYLAND_DISPLAY") {
+        if set("DISPLAY") { Backend::X11 } else { Backend::Wayland }
+    } else if set("SWAYSOCK") {
+        Backend::Sway
+    } else {
+        match interfaces() {
+            Some(list) if !can_overlay(&list) && set("DISPLAY") => {
+                note.get_or_insert_with(|| {
+                    "this compositor has no layer-shell or no screencopy protocol; using X11 through XWayland \
+                     (only X11 game windows can be captured)"
+                        .to_string()
+                });
+                Backend::X11
+            }
+            _ => Backend::Wayland,
+        }
+    };
+    (backend, note)
+}
+
+/// The backend for this session (see `choose`). The first call decides.
 pub fn get() -> &'static dyn Platform {
     static PLATFORM: OnceLock<Box<dyn Platform>> = OnceLock::new();
     PLATFORM
         .get_or_init(|| {
-            let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
-            if !set("WAYLAND_DISPLAY") && !set("HYPRLAND_INSTANCE_SIGNATURE") && set("DISPLAY") {
-                Box::new(x11::X11::new())
-            } else {
-                Box::new(hyprland::Hyprland)
+            let env = |key: &str| std::env::var(key).ok();
+            let (backend, note) = choose(&env, &|| wayland::interfaces().ok());
+            if let Some(note) = note {
+                eprintln!("translate: {note}");
+            }
+            match backend {
+                Backend::Hyprland => Box::new(hyprland::Hyprland) as Box<dyn Platform>,
+                Backend::Sway => Box::new(sway::Sway::new()),
+                Backend::Wayland => Box::new(wayland::Wayland),
+                Backend::X11 => Box::new(x11::X11::new()),
             }
         })
         .as_ref()
@@ -348,6 +426,38 @@ pub fn debug_platform_cli(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_session_environment_picks_the_backend() {
+        let wlroots = || Some(vec!["zwlr_layer_shell_v1".to_string(), "zwlr_screencopy_manager_v1".to_string()]);
+        let gnome = || Some(vec!["wl_compositor".to_string(), "xdg_wm_base".to_string()]);
+        let kde = || Some(vec!["zwlr_layer_shell_v1".to_string(), "ext_data_control_manager_v1".to_string()]);
+        let pick = |vars: &[(&str, &str)], interfaces: &dyn Fn() -> Option<Vec<String>>| {
+            let env = |key: &str| vars.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string());
+            choose(&env, interfaces).0
+        };
+        const W: (&str, &str) = ("WAYLAND_DISPLAY", "wayland-1");
+        const X: (&str, &str) = ("DISPLAY", ":0");
+        // Plain X11 session.
+        assert_eq!(pick(&[X], &|| None), Backend::X11);
+        // Hyprland and Sway by their own variables, XWayland or not.
+        assert_eq!(pick(&[W, X, ("HYPRLAND_INSTANCE_SIGNATURE", "abc")], &wlroots), Backend::Hyprland);
+        assert_eq!(pick(&[W, X, ("SWAYSOCK", "/run/sway.sock")], &wlroots), Backend::Sway);
+        // Another wlroots-style compositor.
+        assert_eq!(pick(&[W, X], &wlroots), Backend::Wayland);
+        // No layer-shell / capture: X11 through XWayland, if there is one.
+        assert_eq!(pick(&[W, X], &gnome), Backend::X11);
+        assert_eq!(pick(&[W, X], &kde), Backend::X11);
+        assert_eq!(pick(&[W], &gnome), Backend::Wayland);
+        // Can't ask the compositor: assume it can.
+        assert_eq!(pick(&[W, X], &|| None), Backend::Wayland);
+        // The override wins; a typo doesn't.
+        assert_eq!(pick(&[W, X, ("HYPRLAND_INSTANCE_SIGNATURE", "abc"), ("TRANSLATE_BACKEND", "x11")], &wlroots), Backend::X11);
+        assert_eq!(pick(&[X, ("TRANSLATE_BACKEND", "Wayland")], &|| None), Backend::Wayland);
+        assert_eq!(pick(&[X, ("TRANSLATE_BACKEND", "kde")], &|| None), Backend::X11);
+        let env = |key: &str| (key == "TRANSLATE_BACKEND").then(|| "kde".to_string());
+        assert!(choose(&env, &|| None).1.is_some());
+    }
 
     #[test]
     fn local_rect_clips_to_the_window() {

@@ -1,7 +1,7 @@
 // Hyprland: `hyprctl -j` for queries, the event socket (.socket2.sock)
 // for changes, the Wayland capture protocols for pixels.
 
-use super::{EVENT_TICK, Event, FOCUS_SETTLE, FrameStream, MONITOR_SETTLE, Output, Platform, Window};
+use super::{EVENT_TICK, Event, FOCUS_SETTLE, FrameStream, MONITOR_SETTLE, Output, Platform, Window, wayland};
 use crate::{capture, capture_toplevel, ipc};
 use anyhow::{Result, anyhow, bail};
 use std::time::{Duration, Instant};
@@ -227,48 +227,12 @@ impl Platform for Hyprland {
         capture::capture_region(x, y, w, h)
     }
 
-    /// `slurp -d`, whose output format is set-region's.
     fn select_region(&self) -> Result<Option<String>> {
-        let out = match std::process::Command::new("slurp").arg("-d").output() {
-            Ok(out) => out,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                bail!("slurp not found (pacman -S slurp / apt install slurp)")
-            }
-            Err(e) => bail!("slurp: {e}"),
-        };
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            if stderr.contains("selection cancelled") || out.stderr.is_empty() {
-                return Ok(None);
-            }
-            bail!("slurp exited {}: {}", out.status, stderr.trim());
-        }
-        let region = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        Ok((!region.is_empty()).then_some(region))
+        wayland::select_region()
     }
 
-    /// `wl-copy --sensitive`; the text goes through stdin.
     fn copy_sensitive(&self, text: &str) -> Result<()> {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        let mut child = Command::new("wl-copy")
-            .arg("--sensitive")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| match e.kind() {
-                std::io::ErrorKind::NotFound => anyhow!("wl-copy not found (install wl-clipboard)"),
-                _ => anyhow!("wl-copy: {e}"),
-            })?;
-        let written = child.stdin.take().map(|mut stdin| stdin.write_all(text.as_bytes()));
-        // wl-copy reads all of stdin, forks a clipboard server and exits.
-        let status = child.wait().map_err(|e| anyhow!("wl-copy: {e}"))?;
-        match written {
-            Some(Err(e)) => bail!("writing to wl-copy: {e}"),
-            _ if !status.success() => bail!("wl-copy exited {status}"),
-            _ => Ok(()),
-        }
+        wayland::copy_sensitive(text)
     }
 }
 

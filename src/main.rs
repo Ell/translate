@@ -57,6 +57,10 @@ Daemon commands (* = starts the daemon if it isn't running):
                           pipeline keeps running; no argument toggles. For a
                           hold key: bind press to `peek on`, release to
                           `peek off`
+  translation [on|off]    off = OCR only: show the text as read, untranslated,
+                          and unload the translation model; no argument
+                          toggles. Lasts until the config is next loaded
+                          (`[translation] enabled` sets it for good)
   copy-jp                 copy the shown Japanese (all boxes, reading order)
   copy-en                 copy the shown English to the clipboard, marked
                           sensitive; fails if nothing is shown
@@ -518,9 +522,28 @@ fn main() -> ExitCode {
     // keep winit's logical px equal to them for the overlay window. The
     // settings window keeps the desktop's scale.
     let settings = std::env::args().nth(1).is_some_and(|a| a == "settings");
-    if !settings && std::env::var_os("WINIT_X11_SCALE_FACTOR").is_none() {
+    const SCALE: &str = "WINIT_X11_SCALE_FACTOR";
+    const SCALE_IS_OURS: &str = "TRANSLATE_X11_SCALE_SET";
+    if settings {
+        // Opened from the daemon's tray: don't inherit its pixel scale.
+        if std::env::var_os(SCALE_IS_OURS).is_some() {
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(SCALE) };
+        }
+    } else if std::env::var_os(SCALE).is_none() {
         // SAFETY: as above.
-        unsafe { std::env::set_var("WINIT_X11_SCALE_FACTOR", "1") };
+        unsafe {
+            std::env::set_var(SCALE, "1");
+            std::env::set_var(SCALE_IS_OURS, "1");
+        }
+    }
+    // The X11 backend inside a Wayland session (XWayland, see
+    // platform::choose): the overlay has to be an X11 window, and the
+    // window library goes for Wayland as long as this is set.
+    let daemon = std::env::args().len() == 1;
+    if daemon && platform::get().name() == "x11" && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        // SAFETY: as above (choosing the backend starts no thread).
+        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
     }
     // Privacy: never install a log/tracing subscriber (no env_logger, no
     // mistralrs `.with_logging()`). iced_graphics trace-logs every rendered

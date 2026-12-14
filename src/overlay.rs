@@ -208,6 +208,9 @@ struct App {
     surface: Option<WindowId>,
     /// Previous surface, removed once `surface` has opened.
     retiring: Option<WindowId>,
+    /// Boxes are off the screen for a moment so a shot of the composited
+    /// screen doesn't show them (see `capture_screen`).
+    blank: bool,
     /// X11: the X id of `surface` (None until it has opened) and the shape
     /// last applied to it.
     xid: Option<u32>,
@@ -276,6 +279,8 @@ enum Message {
     GameFocus(bool),
     /// `auto` run `seq` finished: the region to translate (None = failed).
     AutoRegion(u64, Option<Rect>),
+    /// Take the boxes off the screen (true) or put them back.
+    Blank(bool),
     /// X11: the X id of window `WindowId`.
     XWindow(WindowId, u64),
     /// X11: time to put the overlay back on top of the stack.
@@ -298,6 +303,7 @@ impl App {
             },
             surface: None,
             retiring: None,
+            blank: false,
             xid: None,
             x11_shape: None,
             output: None,
@@ -366,6 +372,10 @@ impl App {
         let task = self.handle(message);
         self.relayout();
         self.sync_x11_shape();
+        let drawn = self.mode == OverlayMode::Active
+            && !(self.paused || self.peek || self.blank)
+            && (self.subtitle.is_some() || self.boxes.iter().any(|b| b.placed.is_some()));
+        BOXES_DRAWN.store(drawn, Ordering::Release);
         task
     }
 
@@ -461,6 +471,10 @@ impl App {
                 }
                 Task::none()
             }
+            Message::Blank(on) => {
+                self.blank = on;
+                Task::none()
+            }
             Message::Raise => {
                 if let Some(xid) = self.xid {
                     platform::x11::raise(xid);
@@ -539,7 +553,8 @@ impl App {
         self.shown_text = Some(update.text_hash);
         // Counts only: OCR text and translations are never logged.
         if !is_en(&cfg()) {
-            eprintln!("translate: {} translated boxes", self.boxes.len());
+            let what = if cfg().translation.enabled { "translated" } else { "source (translation off)" };
+            eprintln!("translate: {} {what} boxes", self.boxes.len());
         }
         let Some(secs) = self.auto_hide_secs else {
             return Task::none();
@@ -709,6 +724,16 @@ impl App {
                 }
                 Task::none()
             }
+            Translation(want) => {
+                let mut new = (*cfg()).clone();
+                let on = want.unwrap_or(!new.translation.enabled);
+                if on == new.translation.enabled {
+                    return Task::none();
+                }
+                eprintln!("translate: translation {}", if on { "on" } else { "off (OCR only)" });
+                new.translation.enabled = on;
+                self.apply_new_config(new)
+            }
             CopySource => {
                 if let Some(reply) = reply {
                     self.copy_shown(true, reply);
@@ -825,7 +850,9 @@ impl App {
         let auto = (new.behavior.auto_hide_secs > 0).then_some(new.behavior.auto_hide_secs);
         self.auto_hide_secs = auto;
         let follow_focus = new.behavior.follow_focus;
-        let language_changed = new.ocr.language != cfg().ocr.language;
+        // Either one changes what the boxes hold: start the screen over.
+        let language_changed = new.ocr.language != cfg().ocr.language
+            || new.translation.enabled != cfg().translation.enabled;
         dub::configure(&new.dub);
         autoregion::set_source_language(&new.ocr.language);
         replace_config(new);
@@ -1098,6 +1125,8 @@ impl App {
         }
         if is_en(&c) {
             tooltip.push_str("\nsource: English (no translation)");
+        } else if !c.translation.enabled {
+            tooltip.push_str("\ntranslation: off (OCR only)");
         }
         if dub_mode != DubMode::Off {
             tooltip.push_str(&format!(
@@ -1125,6 +1154,7 @@ impl App {
             "output": output,
             "profile": self.current_profile,
             "model": model,
+            "translation": c.translation.enabled,
             "ocr": ocr,
             "vertical": vertical,
             "last_latency_ms": latency,
@@ -1445,14 +1475,16 @@ impl App {
         }
         self.output = output;
         let (gx, gy, gw, gh) = self.global_rect();
-        eprintln!("translate: overlay window {gw}x{gh} at ({gx},{gy})");
+        // The shape (sync_x11_shape) is what keeps the game visible, so no
+        // compositing is needed. Where something does composite, the
+        // window is also see-through, for the boxes' own alpha.
+        let compositing = platform::x11::compositing();
+        eprintln!("translate: overlay window {gw}x{gh} at ({gx},{gy}), compositing: {compositing:?}");
         let (id, open) = iced::window::open(iced::window::Settings {
             size: iced::Size::new(gw as f32, gh as f32),
             position: iced::window::Position::Specific(Point::new(gx as f32, gy as f32)),
             decorations: false,
-            // Opaque on purpose: the shape (sync_x11_shape) is what keeps
-            // the game visible, compositing manager or not.
-            transparent: false,
+            transparent: compositing != platform::x11::Compositing::None,
             level: iced::window::Level::AlwaysOnTop,
             exit_on_close_request: false,
             platform_specific: iced::window::settings::PlatformSpecific {
@@ -1485,7 +1517,7 @@ impl App {
         if self.mode == OverlayMode::Hidden || self.paused {
             return X11Shape::default(); // nothing drawn, click-through everywhere
         }
-        let boxes = self.mode == OverlayMode::Active && !self.peek;
+        let boxes = self.mode == OverlayMode::Active && !self.peek && !self.blank;
         let placed = self.boxes.iter().filter_map(|b| b.placed);
         let subtitle = self.subtitle.as_ref().and_then(|s| s.placed);
         let drawn = placed.chain(subtitle).filter(|_| boxes).map(|p| (p.left, p.top, p.width, p.shown_height));
@@ -1683,7 +1715,7 @@ impl App {
     fn framed_view(&self) -> Element<'_, Message> {
         let frame = self.frame_layer();
         // Peek: the frame only, so the source text shows.
-        if self.mode != OverlayMode::Active || self.peek {
+        if self.mode != OverlayMode::Active || self.peek || self.blank {
             return frame;
         }
         let subtitle = self.subtitle.as_ref().and_then(|s| Some((s, s.placed?)));
@@ -2396,6 +2428,7 @@ enum PipelineEvent {
     Render(RenderUpdate),
     Subtitle(SubtitleUpdate),
     Hide(Hide),
+    Blank(bool),
 }
 
 /// Pipeline threads → iced runtime.
@@ -2419,6 +2452,7 @@ fn render_updates_subscription() -> impl futures::Stream<Item = Message> {
         PipelineEvent::Render(update) => Message::Translated(update),
         PipelineEvent::Hide(hide) => Message::Hide(hide),
         PipelineEvent::Subtitle(update) => Message::Subtitle(update),
+        PipelineEvent::Blank(on) => Message::Blank(on),
     })
 }
 
@@ -3090,17 +3124,61 @@ fn spawn_capture(generation: u64, global: Rect) {
     }
 }
 
-/// Capture once (per-window, falling back to wlr-screencopy) and run the
-/// OCR stage on it.
+/// The overlay is drawing boxes or a subtitle right now (UI thread's word).
+static BOXES_DRAWN: AtomicBool = AtomicBool::new(false);
+/// The screen, boxes included, as the last `capture_screen` found it:
+/// (pipeline generation, hash).
+static SCREEN_SEEN: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+/// Time for the boxes to leave the screen: the UI redraws, the compositor
+/// shows it.
+const BLANK_SETTLE: Duration = Duration::from_millis(120);
+
+/// A shot of the composited screen under the overlay without the
+/// overlay's own boxes, which would otherwise be read back as text: they
+/// come off the screen for the shot. That shows as a blink, so it only
+/// happens when the screen (boxes included; they are see-through enough
+/// for the game to show in the hash) differs from the last look. None =
+/// it doesn't.
+fn capture_screen(generation: u64, global: Rect) -> anyhow::Result<Option<image::RgbaImage>> {
+    let (x, y, w, h) = global;
+    let shot = || platform::get().capture_region(x, y, w, h);
+    if !BOXES_DRAWN.load(Ordering::Acquire) {
+        *lock(&SCREEN_SEEN) = None;
+        return shot().map(Some);
+    }
+    let seen = (generation, frame_hash(&shot()?));
+    if lock(&SCREEN_SEEN).replace(seen) == Some(seen) {
+        return Ok(None);
+    }
+    /// Puts the boxes back, however the shot ends.
+    struct Unblank;
+    impl Drop for Unblank {
+        fn drop(&mut self) {
+            send_event(PipelineEvent::Blank(false));
+        }
+    }
+    send_event(PipelineEvent::Blank(true));
+    let _unblank = Unblank;
+    std::thread::sleep(BLANK_SETTLE);
+    shot().map(Some)
+}
+
+/// Capture once (per-window, falling back to the composited screen) and
+/// run the OCR stage on it.
 fn run_capture(generation: u64, global: Rect) -> anyhow::Result<()> {
     let (img, map) = match capture_via_toplevel(global) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("translate: per-window capture failed ({e:#}); falling back to wlr-screencopy");
-            let (x, y, w, h) = global;
-            let img = platform::get().capture_region(x, y, w, h)?;
-            let scale = img.width() as f32 / w as f32;
-            (img, RenderMap::new((0, 0), scale, w))
+            // Once per pipeline run, not once per poll.
+            static LOGGED_FOR: AtomicU64 = AtomicU64::new(u64::MAX);
+            if LOGGED_FOR.swap(generation, Ordering::AcqRel) != generation {
+                eprintln!("translate: per-window capture failed ({e:#}); reading the screen instead");
+            }
+            let Some(img) = capture_screen(generation, global)? else {
+                return Ok(()); // nothing on screen has changed
+            };
+            let scale = img.width() as f32 / global.2 as f32;
+            (img, RenderMap::new((0, 0), scale, global.2))
         }
     };
     let hash = frame_hash(&img);
@@ -3670,8 +3748,15 @@ fn mt_main() {
 
 fn run_screen_job(job: MtJob, superseded: &AtomicBool) {
     let t0 = Instant::now();
-    let result = (gen_is_current(job.generation) && !superseded.load(Ordering::Acquire))
-        .then(|| catch_unwind(AssertUnwindSafe(|| translate_job(&job, superseded))));
+    let result = (gen_is_current(job.generation) && !superseded.load(Ordering::Acquire)).then(|| {
+        catch_unwind(AssertUnwindSafe(|| {
+            if !cfg().translation.enabled {
+                // OCR only: each box keeps the text that was read.
+                return Ok((job.boxes.iter().map(untranslated).collect(), None));
+            }
+            translate_job(&job, superseded).map(|(out, mt)| (out, Some(mt)))
+        }))
+    });
     lock(&MT).inflight = None;
     match result {
         None => {}
@@ -3680,7 +3765,7 @@ fn run_screen_job(job: MtJob, superseded: &AtomicBool) {
         // Pre-empted by newer text or a stopped pipeline: not an error.
         Some(Ok(Err(e))) if translate::is_cancelled(&e) => {}
         Some(Ok(Err(e))) => eprintln!("translate: translation failed: {e:#}"),
-        Some(Ok(Ok((out, mt)))) => publish(&job, out, superseded, t0.elapsed(), mt.as_ref()),
+        Some(Ok(Ok((out, mt)))) => publish(&job, out, superseded, t0.elapsed(), mt.as_deref()),
     }
 }
 
@@ -3699,6 +3784,9 @@ fn run_subtitle_job(job: SubJob, superseded: &AtomicBool) {
                     text: job.text.clone(),
                     confidence: 1.0,
                 };
+                if !cfg().translation.enabled {
+                    return Ok(vec![untranslated(&line)]); // OCR only: the transcript itself
+                }
                 cached_mt(&cfg())?.translate(std::slice::from_ref(&line))
             }))
         });
@@ -3767,11 +3855,13 @@ fn publish(
     out: Vec<translate::TranslatedBox>,
     superseded: &AtomicBool,
     mt_time: Duration,
-    mt: &dyn translate::Translator,
+    mt: Option<&dyn translate::Translator>,
 ) {
     // Before taking PIPE: the speaker lookup takes the translator's locks.
-    let line = (!superseded.load(Ordering::Acquire) && gen_is_current(job.generation))
-        .then(|| ja_dub_line(job, &out, mt));
+    // Nothing translated (OCR only): nothing to dub.
+    let line = mt
+        .filter(|_| !superseded.load(Ordering::Acquire) && gen_is_current(job.generation))
+        .map(|mt| ja_dub_line(job, &out, mt));
     let boxes = job.map.apply(out);
     let mut p = lock(&PIPE);
     if p.generation != job.generation || superseded.load(Ordering::Acquire) {
@@ -4009,8 +4099,14 @@ fn preload_backends(retry_failed: bool) {
                 }
             }
             // English games need the LLM only to cast voices (dub on +
-            // auto_cast); otherwise its VRAM is freed.
-            if is_en(&c) && !(c.dub.auto_cast && dub::mode() != DubMode::Off) {
+            // auto_cast), and with translation off nothing does;
+            // otherwise its VRAM is freed.
+            let llm_unused = if is_en(&c) {
+                !(c.dub.auto_cast && dub::mode() != DubMode::Off)
+            } else {
+                !c.translation.enabled
+            };
+            if llm_unused {
                 release_mt();
             } else if let Err(e) = cached_mt(&c) {
                 eprintln!("translate: preload: {e:#}");

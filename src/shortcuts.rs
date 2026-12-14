@@ -183,6 +183,12 @@ pub fn waybar_section() -> String {
 /// `translate keys`: the bound shortcuts, the waybar clicks, then the
 /// useful commands without a key, each with a ready-to-paste bind.
 pub fn report() -> String {
+    if !on_hyprland() {
+        return "Shortcuts are only read from a Hyprland config. In this session, bind the commands\n\
+                (`translate select`, `translate toggle`, `translate auto`, `translate peek on` / `peek off`, ...)\n\
+                in your window manager or hotkey daemon; the README has an example for each.\n"
+            .to_string();
+    }
     let h = hypr();
     let entries = fold(&shortcuts_of(&h.binds));
     let mut out = String::new();
@@ -544,7 +550,16 @@ fn config_dirs(app: &str) -> Vec<PathBuf> {
     dirs
 }
 
+/// Whether this is a Hyprland session: a leftover Hyprland config says
+/// nothing about the keys of another window manager.
+fn on_hyprland() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
+}
+
 fn hypr_file() -> Option<PathBuf> {
+    if !on_hyprland() {
+        return None;
+    }
     config_dirs("hypr")
         .into_iter()
         .flat_map(|d| [d.join("hyprland.lua"), d.join("hyprland.conf")])
