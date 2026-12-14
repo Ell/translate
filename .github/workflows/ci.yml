@@ -41,4 +41,7 @@ jobs:
       - name: Test
         run: cargo test --locked
       - name: Scripts parse
-        run: bash -n install.sh packaging/dist.sh packaging/install-release.sh
+        run: |
+          for script in install.sh packaging/*.sh; do
+            bash -n "$script"
+          done
