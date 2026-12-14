@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Translate Settings
+Comment=Configure the translate overlay, models, dubbing and character voices
+Exec=@BIN@ settings
+Icon=preferences-desktop-locale
+Terminal=false
+StartupNotify=false
+Categories=Settings;
+Keywords=translate;settings;overlay;dub;voices;

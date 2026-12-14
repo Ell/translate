@@ -1,0 +1,70 @@
+[package]
+name = "translate"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+iced = { version = "0.14", features = ["canvas", "tokio"] }
+iced_layershell = "0.18"
+iced_runtime = "0.14"
+tokio = { version = "1", features = ["net", "io-util", "rt", "macros", "sync", "time"] }
+futures = "0.3"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+memmap2 = "0.9"
+nix = { version = "0.31", features = ["fs", "mman"] }
+anyhow = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+directories = "6"
+ksni = { version = "0.3", features = ["blocking"] }
+arc-swap = "1"
+serde_json = "1"
+# Git-only release (crates.io stops at 0.8.1); pulls candle from git too.
+mistralrs = { git = "https://github.com/EricLBuehler/mistral.rs", tag = "v0.9.4" }
+# Clef (src/decide) runs its quantized matmuls through the same GGUF kernels
+# as the LLM. candle's own fast MMQ/MMVQ path must not be used in this
+# binary: candle-kernels and mistralrs-quant export identically named C
+# launchers (launch_mmq_gguf_*) with different signatures, the linker keeps
+# mistralrs-quant's, and candle's calls then pass a bad stream (segfault).
+# Same package/tag as mistralrs's copy: no extra build.
+mistralrs-quant = { git = "https://github.com/EricLBuehler/mistral.rs", tag = "v0.9.4" }
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "download-binaries", "ndarray", "tls-rustls"] }
+ndarray = "0.17"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+# Same version + default features as mistralrs's copy: no extra build.
+sha2 = "0.10"
+rfd = "0.17"
+tokio-util = { version = "0.7", features = ["io"] }
+libc = "0.2"
+# Audio subtitles (Whisper ASR). Same candle git rev as mistralrs v0.9.4
+# (keep in sync on upgrades), so nothing extra compiles; candle's CUDA
+# comes from the `cuda` feature below via mistralrs.
+candle-core = { git = "https://github.com/huggingface/candle.git", rev = "66a8cf184a5a519671454066b1b9efd446ec9f5c" }
+candle-nn = { git = "https://github.com/huggingface/candle.git", rev = "66a8cf184a5a519671454066b1b9efd446ec9f5c" }
+realfft = "3.5"
+hound = "3.5"
+rubato = "0.16"
+# NFKC for cast name-plate keys; tokenizers already builds it.
+unicode-normalization-alignments = "0.1.12"
+
+[features]
+default = []
+# ort/cuda pulls the CUDA 12/13 ORT build (picked from `nvcc --version`).
+# Its libonnxruntime_providers_{shared,cuda}.so must sit next to the
+# binary; install.sh copies them. (ort's `copy-dylibs` panics on cargo's
+# new build-dir layout, so it's not used.)
+cuda = ["mistralrs/cuda", "ort/cuda"]
+cudnn = ["cuda", "mistralrs/cudnn"]
+flash-attn = ["cuda", "mistralrs/flash-attn"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false

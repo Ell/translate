@@ -1,0 +1,32 @@
+[Desktop Entry]
+Type=Application
+Name=Translate
+GenericName=Game Text Translator
+Comment=Translate (and optionally dub) Japanese or English game text on screen
+Exec=@BIN@
+Icon=preferences-desktop-locale
+Terminal=false
+StartupNotify=false
+Categories=Utility;
+Keywords=translate;japanese;ocr;overlay;visual novel;subtitles;dub;
+Actions=select;auto;toggle;settings;quit;
+
+[Desktop Action select]
+Name=Select Region
+Exec=@BIN@ select
+
+[Desktop Action auto]
+Name=Auto-detect Dialogue Box
+Exec=@BIN@ auto
+
+[Desktop Action toggle]
+Name=Show / Hide Overlay
+Exec=@BIN@ toggle
+
+[Desktop Action settings]
+Name=Settings
+Exec=@BIN@ settings
+
+[Desktop Action quit]
+Name=Quit
+Exec=@BIN@ quit

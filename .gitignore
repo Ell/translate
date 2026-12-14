@@ -1,0 +1,22 @@
+/target
+
+.vscode/
+.idea/
+*.swp
+.DS_Store
+
+# Local notes / agent artifacts
+PLAN.md
+CLAUDE.md
+.claude/
+.cursor/
+.cursorrules
+.aider*
+.continuerules
+.windsurfrules
+TODO.md
+NOTES.md
+SCRATCH.md
+
+# local test video
+/example.mp4
