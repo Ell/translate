@@ -1,20 +1,28 @@
-// Unix-socket IPC. Daemon listens, CLI sends one newline-terminated line.
+// IPC. Daemon listens, CLI sends one newline-terminated line.
 // Query verbs (status, copy-*, dub, read, dub-*) get one line back on the same connection:
 // `ok[ PAYLOAD]` or `err MESSAGE`; every other verb is fire-and-forget.
-// Single instance: the daemon holds an exclusive flock on
-// $XDG_RUNTIME_DIR/translate.lock for its whole life and only touches the
-// socket file while holding it.
+// Single instance: the daemon holds an instance lock for its whole life
+// and only sets up the endpoint while holding it.
+//
+// Transports: a Unix socket in $XDG_RUNTIME_DIR with a flock beside it
+// (ipc/unix.rs), a named pipe with a named mutex on Windows (ipc/win32.rs).
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as transport;
+#[cfg(windows)]
+mod win32;
+#[cfg(windows)]
+use win32 as transport;
+
+pub use transport::{endpoint, runtime_dir};
 
 use futures::{SinkExt, StreamExt};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
-use nix::errno::Errno;
-use nix::fcntl::{Flock, FlockArg};
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
@@ -213,7 +221,7 @@ pub struct Request {
 /// The client connection of a query, answered once (later answers are
 /// dropped). Dropped unanswered, the client sees EOF and reports an error.
 #[derive(Clone)]
-pub struct Reply(Arc<Mutex<Option<UnixStream>>>);
+pub struct Reply(Arc<Mutex<Option<transport::Conn>>>);
 
 impl std::fmt::Debug for Reply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -222,7 +230,7 @@ impl std::fmt::Debug for Reply {
 }
 
 impl Reply {
-    fn new(conn: UnixStream) -> Self {
+    fn new(conn: transport::Conn) -> Self {
         // A client that stopped reading can't stall the caller for long.
         let _ = conn.set_write_timeout(Some(Duration::from_secs(1)));
         Self(Arc::new(Mutex::new(Some(conn))))
@@ -265,43 +273,9 @@ fn parse_set_region(s: &str) -> Option<IpcCommand> {
     Some(IpcCommand::SetRegion(x, y, w, h))
 }
 
-pub fn runtime_dir() -> PathBuf {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-}
-
-pub fn socket_path() -> PathBuf {
-    runtime_dir().join("translate.sock")
-}
-
-fn lock_path() -> PathBuf {
-    runtime_dir().join("translate.lock")
-}
-
-fn open_lock_file() -> std::io::Result<File> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(lock_path())
-}
-
 /// True while a daemon holds the instance lock (running or still starting).
 fn daemon_lock_held() -> bool {
-    let Ok(f) = open_lock_file() else {
-        return false;
-    };
-    // Probe with a SHARED lock, released again on drop: concurrent probes
-    // (e.g. one waybar module per monitor polling `status --json` at the
-    // same moment) never see each other as a daemon; only the daemon's
-    // exclusive lock makes this fail.
-    matches!(
-        Flock::lock(f, FlockArg::LockSharedNonblock),
-        Err((_, Errno::EWOULDBLOCK))
-    )
+    transport::instance_locked()
 }
 
 /// After `quit`: wait until the daemon has released the instance lock.
@@ -331,28 +305,31 @@ pub fn send_query(cmd: &str) -> Result<Option<Result<String, String>>, Box<dyn s
     let parsed = IpcCommand::parse(cmd)
         .filter(IpcCommand::is_query)
         .ok_or_else(|| format!("not a query: {cmd}"))?;
-    Ok(query(&socket_path(), cmd, parsed.answer_timeout()))
+    Ok(query(cmd, parsed.answer_timeout()))
 }
 
 pub fn send_cli(cmd: &str) -> Result<Sent, Box<dyn std::error::Error>> {
     let Some(parsed) = IpcCommand::parse(cmd) else {
         return Err(format!("unknown command: {cmd} (run `translate help` for usage)").into());
     };
-    let path = socket_path();
     if parsed.is_query() {
         // The answer is dropped here; `send_query` returns it.
-        return Ok(match query(&path, cmd, parsed.answer_timeout()) {
+        return Ok(match query(cmd, parsed.answer_timeout()) {
             Some(_) => Sent::Delivered,
             None => Sent::NotRunning,
         });
     }
-    if try_send(&path, cmd).is_ok() {
+    if try_send(cmd).is_ok() {
         return Ok(Sent::Delivered);
     }
     // Lock held but socket not accepting yet = a daemon is starting up.
     if !daemon_lock_held() {
         if !parsed.autostarts() {
             return Ok(Sent::NotRunning);
+        }
+        #[cfg(windows)]
+        if !transport::can_start_daemon() {
+            return Err(transport::NOT_ON_DESKTOP.into());
         }
         // Lets the daemon open its overlay on the region's monitor right
         // away instead of moving it there after start.
@@ -365,7 +342,7 @@ pub fn send_cli(cmd: &str) -> Result<Sent, Box<dyn std::error::Error>> {
     // Wait for the socket to accept before sending.
     let start = Instant::now();
     loop {
-        if try_send(&path, cmd).is_ok() {
+        if try_send(cmd).is_ok() {
             return Ok(Sent::Delivered);
         }
         if start.elapsed() > Duration::from_secs(5) {
@@ -379,28 +356,32 @@ pub fn send_cli(cmd: &str) -> Result<Sent, Box<dyn std::error::Error>> {
     }
 }
 
-fn try_send(path: &Path, cmd: &str) -> std::io::Result<()> {
-    let mut s = UnixStream::connect(path)?;
+fn try_send(cmd: &str) -> std::io::Result<()> {
+    let mut s = transport::connect()?;
     writeln!(s, "{cmd}")?;
     Ok(())
 }
 
 /// Send a query verb and read its one-line answer. None = no daemon is
 /// accepting connections.
-fn query(path: &Path, cmd: &str, timeout: Duration) -> Option<Result<String, String>> {
-    let mut s = UnixStream::connect(path).ok()?;
+fn query(cmd: &str, timeout: Duration) -> Option<Result<String, String>> {
+    let mut s = transport::connect().ok()?;
     let _ = s.set_read_timeout(Some(timeout));
     let _ = s.set_write_timeout(Some(timeout));
     if writeln!(s, "{cmd}").is_err() {
         return Some(Err("daemon closed the connection".into()));
     }
     let mut line = String::new();
-    let read = BufReader::new((&s).take(1 << 20)).read_line(&mut line);
+    let read = BufReader::new((&mut s).take(1 << 20)).read_line(&mut line);
     let line = line.trim_end_matches(['\n', '\r']);
     Some(match read {
         Ok(_) if line == "ok" => Ok(String::new()),
         Ok(_) if line.starts_with("ok ") => Ok(line[3..].to_string()),
         Ok(_) if line.starts_with("err ") => Err(line[4..].to_string()),
+        // Windows PowerShell 5.1 has no `&&`.
+        Ok(_) if cfg!(windows) => {
+            Err("daemon gave no answer (older version? run `translate quit`, then `translate`)".into())
+        }
         Ok(_) => Err("daemon gave no answer (older version? `translate quit && translate`)".into()),
         Err(e)
             if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) =>
@@ -415,7 +396,7 @@ fn query(path: &Path, cmd: &str, timeout: Duration) -> Option<Result<String, Str
 /// see `daemon_starting`).
 pub fn query_status() -> Option<Result<String, String>> {
     let cmd = IpcCommand::Status;
-    query(&socket_path(), &cmd.as_cli(), cmd.answer_timeout())
+    query(&cmd.as_cli(), cmd.answer_timeout())
 }
 
 /// A daemon holds the instance lock but isn't accepting yet.
@@ -447,28 +428,37 @@ fn spawn_daemon(start_region: Option<(i32, i32, u32, u32)>) -> std::io::Result<(
         .truncate(true)
         .open(&log_path);
 
-    let mut cmd = Command::new(exe);
-    if let Some((x, y, w, h)) = start_region {
-        cmd.env(START_REGION_ENV, format!("{x},{y} {w}x{h}"));
-    }
-    // Own process group: a Ctrl-C / SIGHUP aimed at the invoking shell
-    // or keybind runner must not take the daemon down with it.
-    cmd.stdin(Stdio::null()).process_group(0);
-    match log {
-        Ok(f) => {
-            let f2 = f.try_clone()?;
-            cmd.stdout(f).stderr(f2);
+    let region = start_region.map(|(x, y, w, h)| format!("{x},{y} {w}x{h}"));
+    #[cfg(windows)]
+    return transport::spawn_daemon(&exe, region.as_deref().map(|r| (START_REGION_ENV, r)), log.ok());
+    #[cfg(unix)]
+    {
+        let mut cmd = Command::new(exe);
+        if let Some(region) = region {
+            cmd.env(START_REGION_ENV, region);
         }
-        Err(_) => {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.stdin(Stdio::null());
+        transport::detach(&mut cmd);
+        match log {
+            Ok(f) => {
+                let f2 = f.try_clone()?;
+                cmd.stdout(f).stderr(f2);
+            }
+            Err(_) => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
         }
+        cmd.spawn()?;
+        Ok(())
     }
-    cmd.spawn()?;
-    Ok(())
 }
 
 pub fn log_dir() -> PathBuf {
     if let Some(d) = directories::ProjectDirs::from("", "", "translate") {
+        // Windows has no state dir: local app data, so the log never roams.
+        if cfg!(windows) {
+            return d.data_local_dir().to_path_buf();
+        }
         d.state_dir()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| d.data_dir().to_path_buf())
@@ -482,10 +472,10 @@ pub fn log_path() -> PathBuf {
 }
 
 pub fn is_daemon_running() -> bool {
-    UnixStream::connect(socket_path()).is_ok()
+    transport::connect().is_ok()
 }
 
-static INSTANCE_LOCK: OnceLock<Flock<File>> = OnceLock::new();
+static INSTANCE_LOCK: OnceLock<transport::InstanceLock> = OnceLock::new();
 static INCOMING: OnceLock<futures::lock::Mutex<UnboundedReceiver<Request>>> = OnceLock::new();
 
 /// Daemon startup, before any window exists: take the instance lock, then
@@ -494,33 +484,12 @@ static INCOMING: OnceLock<futures::lock::Mutex<UnboundedReceiver<Request>>> = On
 /// holds the lock. Err = the caller must exit rather than run an overlay
 /// nothing can control.
 pub fn start_daemon_listener() -> std::io::Result<bool> {
-    let mut f = open_lock_file()?;
-    // Retry briefly: a CLI's daemon_lock_held() probe holds it for an instant.
-    let mut tries = 0;
-    let lock = loop {
-        match Flock::lock(f, FlockArg::LockExclusiveNonblock) {
-            Ok(lock) => break lock,
-            Err((back, Errno::EWOULDBLOCK)) if tries < 10 => {
-                f = back;
-                tries += 1;
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err((_, Errno::EWOULDBLOCK)) => return Ok(false),
-            Err((_, e)) => return Err(e.into()),
-        }
+    let Some(lock) = transport::try_lock_instance()? else {
+        return Ok(false);
     };
     let _ = INSTANCE_LOCK.set(lock);
 
-    let path = socket_path();
-    // We hold the lock, so any socket file left here is stale.
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let listener = UnixListener::bind(&path).map_err(|e| {
-        std::io::Error::new(e.kind(), format!("ipc bind {}: {e}", path.display()))
-    })?;
+    let listener = transport::bind()?;
     let (tx, rx) = futures::channel::mpsc::unbounded();
     let _ = INCOMING.set(futures::lock::Mutex::new(rx));
     thread::Builder::new()
@@ -529,10 +498,10 @@ pub fn start_daemon_listener() -> std::io::Result<bool> {
     Ok(true)
 }
 
-fn accept_loop(listener: UnixListener, tx: UnboundedSender<Request>) {
+fn accept_loop(listener: transport::Listener, tx: UnboundedSender<Request>) {
     loop {
-        let conn = match listener.accept() {
-            Ok((c, _)) => c,
+        let mut conn = match listener.accept() {
+            Ok(c) => c,
             Err(_) => {
                 // EMFILE and friends: back off instead of spinning.
                 thread::sleep(Duration::from_millis(50));
@@ -543,7 +512,7 @@ fn accept_loop(listener: UnixListener, tx: UnboundedSender<Request>) {
         // closes stalls the queue for at most the timeout.
         let _ = conn.set_read_timeout(Some(Duration::from_secs(1)));
         let mut line = String::new();
-        if BufReader::new((&conn).take(4096)).read_line(&mut line).is_err() {
+        if BufReader::new((&mut conn).take(4096)).read_line(&mut line).is_err() {
             continue;
         }
         let Some(cmd) = IpcCommand::parse(&line) else {

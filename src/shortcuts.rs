@@ -1,5 +1,7 @@
 // The user's Hyprland binds for `translate …`, for the waybar tooltip, the
-// tray, `translate keys` and the settings window.
+// tray, `translate keys` and the settings window. On Windows the binds are
+// the `[hotkeys]` section of config.toml instead (registered by
+// hotkeys.rs), and the Hyprland reader below goes unused.
 //
 // Read from the config file itself: `hyprctl binds -j` shows a Lua bind's
 // dispatcher only as "__lua" plus a ref number. hyprland.lua wins when it
@@ -7,6 +9,9 @@
 // Lua interpreter: string locals, `..` and option tables resolve; anything
 // else (loop variables, function calls) is "unknown", which only matters
 // for suggesting free keys. Results are cached until a file's mtime moves.
+
+// The Hyprland reader is compiled (and tested) on Windows but not called.
+#![cfg_attr(windows, allow(dead_code))]
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -45,8 +50,19 @@ impl Entry {
 }
 
 /// The bound shortcuts, in config order.
+#[cfg(unix)]
 pub fn shortcuts() -> Vec<Shortcut> {
     shortcuts_of(&hypr().binds)
+}
+
+/// The bound shortcuts, in config order. In the daemon, keys that were
+/// refused at registration do nothing, so they are left out.
+#[cfg(windows)]
+pub fn shortcuts() -> Vec<Shortcut> {
+    let refused = crate::hotkeys::failed();
+    let mut list = hotkey_shortcuts(&hotkeys_config());
+    list.retain(|s| !refused.contains(&s.keys));
+    list
 }
 
 /// The shortcut list for people (hold pairs folded).
@@ -55,8 +71,15 @@ pub fn entries() -> Vec<Entry> {
 }
 
 /// The Hyprland config file the binds come from.
+#[cfg(unix)]
 pub fn config_file() -> Option<PathBuf> {
     hypr().file.clone()
+}
+
+/// The file the binds come from: config.toml.
+#[cfg(windows)]
+pub fn config_file() -> Option<PathBuf> {
+    Some(crate::config::config_path())
 }
 
 /// The first entry running one of `commands`, as a key hint.
@@ -165,7 +188,11 @@ pub fn markup_escape(s: &str) -> String {
 pub fn tooltip_text(entries: &[Entry], clicks: &[(String, String)]) -> String {
     let mut out = String::from("Shortcuts");
     if entries.is_empty() {
-        out.push_str("\nnone bound in Hyprland (`translate keys` suggests some)");
+        if cfg!(windows) {
+            out.push_str("\nnone set (`translate keys` lists them)");
+        } else {
+            out.push_str("\nnone bound in Hyprland (`translate keys` suggests some)");
+        }
     }
     for e in entries {
         let _ = write!(out, "\n{} — {}", e.hint(), e.what);
@@ -185,6 +212,7 @@ pub fn waybar_section() -> String {
 
 /// `translate keys`: the bound shortcuts, the waybar clicks, then the
 /// useful commands without a key, each with a ready-to-paste bind.
+#[cfg(unix)]
 pub fn report() -> String {
     if !on_hyprland() {
         return "Shortcuts are only read from a Hyprland config. In this session, bind the commands\n\
@@ -230,6 +258,111 @@ pub fn report() -> String {
     }
     if suggestions.iter().any(|s| s.lines.iter().any(|l| l.contains('<'))) {
         out.push_str("  (<keys>: pick a combination that's still free)\n");
+    }
+    out
+}
+
+/// `translate keys` on Windows: the `[hotkeys]` binds, entries that do
+/// not parse, and the actions without a key.
+#[cfg(windows)]
+pub fn report() -> String {
+    let mut out = hotkeys_report(&hotkeys_config(), &crate::config::config_path());
+    // Only the running translate knows which keys it could not register.
+    let refused: Vec<String> = crate::ipc::query_status()
+        .and_then(Result::ok)
+        .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+        .and_then(|v| v["hotkeys_failed"].as_array().cloned())
+        .map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if !refused.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nThese keys don't work: {}. Another program has them, or they type a character on your \
+             keyboard layout.",
+            refused.join(", ")
+        );
+    }
+    out
+}
+
+/// `[hotkeys]` from config.toml, without the side effects of
+/// `config::load` (no default file written). Missing or unreadable: the
+/// defaults, which is what the daemon would use too.
+#[cfg(windows)]
+fn hotkeys_config() -> crate::config::Hotkeys {
+    #[derive(serde::Deserialize, Default)]
+    struct Only {
+        #[serde(default)]
+        hotkeys: crate::config::Hotkeys,
+    }
+    let path = crate::config::config_path();
+    let parsed = cached(&HOTKEYS, Some(path), |path| {
+        let only = path
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|body| toml::from_str::<Only>(&body).ok())
+            .unwrap_or_default();
+        (only.hotkeys, Vec::new())
+    });
+    parsed.as_ref().clone()
+}
+
+#[cfg(windows)]
+static HOTKEYS: Mutex<Option<Cached<crate::config::Hotkeys>>> = Mutex::new(None);
+
+/// The `[hotkeys]` binds as shortcuts. A hold key is a press `peek on`
+/// plus a release `peek off` on the same keys, as a Hyprland config
+/// writes it, so `fold` shows it as one hold entry.
+#[cfg_attr(unix, allow(dead_code))]
+fn hotkey_shortcuts(cfg: &crate::config::Hotkeys) -> Vec<Shortcut> {
+    let mut out = Vec::new();
+    for b in crate::hotkeys::binds(cfg).0 {
+        let keys = b.combo.to_string();
+        if b.hold {
+            out.push(Shortcut { keys: keys.clone(), command: format!("{} on", b.command), release: false });
+            out.push(Shortcut { keys, command: format!("{} off", b.command), release: true });
+        } else {
+            out.push(Shortcut { keys, command: b.command, release: false });
+        }
+    }
+    out
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+fn hotkeys_report(cfg: &crate::config::Hotkeys, file: &Path) -> String {
+    let mut out = String::new();
+    if !cfg.enabled {
+        let _ = writeln!(out, "Hotkeys are off. Set enabled = true under [hotkeys] in {} to use them.", file.display());
+        return out;
+    }
+    let _ = writeln!(out, "Hotkeys (from {}):", file.display());
+    let entries = fold(&hotkey_shortcuts(cfg));
+    if entries.is_empty() {
+        out.push_str("  (none set)\n");
+    }
+    let rows: Vec<(String, String)> = entries.iter().map(|e| (e.hint(), e.what.clone())).collect();
+    out.push_str(&aligned(&rows));
+
+    let problems = crate::hotkeys::binds(cfg).1;
+    if !problems.is_empty() {
+        out.push_str("\nNot understood:\n");
+        for p in &problems {
+            let _ = writeln!(out, "  {p}");
+        }
+    }
+
+    let unset: Vec<(String, String)> = crate::hotkeys::ACTIONS
+        .iter()
+        .filter(|(key, _, _)| crate::hotkeys::entry(cfg, key).trim().is_empty())
+        .map(|(key, command, hold)| {
+            let what = if *hold { "hold: peek at the original".to_string() } else { describe(command) };
+            (key.to_string(), what)
+        })
+        .collect();
+    if unset.is_empty() {
+        out.push_str("\nEvery action has a key.\n");
+    } else {
+        out.push_str("\nNo key yet. Set one in the settings window or under [hotkeys] in that file:\n");
+        out.push_str(&aligned(&unset));
     }
     out
 }
@@ -1415,6 +1548,58 @@ submap = reset
         let binds = vec![Bind { mods: None, key: None, exec: None, release: false, submap: false }];
         let s = suggest(&binds, true);
         assert!(s.iter().all(|s| s.lines[0].contains("<keys>")));
+    }
+
+    #[test]
+    fn hotkeys_listing() {
+        // Not `Default`: on Windows that has keys set.
+        let blank = String::new;
+        let mut cfg = crate::config::Hotkeys {
+            enabled: true,
+            select: blank(),
+            auto: blank(),
+            toggle: blank(),
+            peek: blank(),
+            capture: blank(),
+            select_text: blank(),
+            copy_jp: blank(),
+            copy_en: blank(),
+            read: blank(),
+            dub_toggle: blank(),
+        };
+        cfg.select = "Ctrl+Alt+T".into();
+        cfg.peek = "ctrl + alt + z".into();
+        cfg.toggle = "Ctrl+Alt+Shift+T".into();
+        cfg.read = "Ctrl+Hyper".into();
+        let e = fold(&hotkey_shortcuts(&cfg));
+        assert_eq!(e.len(), 3);
+        assert_eq!(hint_for(&e, &["peek"]).as_deref(), Some("hold Ctrl+Alt+Z"));
+        assert_eq!(hint_for(&e, &["toggle"]).as_deref(), Some("Ctrl+Alt+Shift+T"));
+        assert_eq!(hint_for(&e, &["read"]), None);
+        assert_eq!(
+            hotkeys_report(&cfg, Path::new("C:/x/config.toml")),
+            "Hotkeys (from C:/x/config.toml):\n\
+             \x20 Ctrl+Alt+T         select a region\n\
+             \x20 Ctrl+Alt+Shift+T   show / hide\n\
+             \x20 hold Ctrl+Alt+Z    peek at the original\n\
+             \n\
+             Not understood:\n\
+             \x20 read: translate can't use \"Hyper\" as a key.\n\
+             \n\
+             No key yet. Set one in the settings window or under [hotkeys] in that file:\n\
+             \x20 auto          auto-detect the dialogue box\n\
+             \x20 capture       capture now\n\
+             \x20 select_text   select text with the mouse (toggle)\n\
+             \x20 copy_jp       copy the Japanese\n\
+             \x20 copy_en       copy the English\n\
+             \x20 dub_toggle    dubbing on / off\n"
+        );
+        cfg.enabled = false;
+        assert_eq!(
+            hotkeys_report(&cfg, Path::new("C:/x/config.toml")),
+            "Hotkeys are off. Set enabled = true under [hotkeys] in C:/x/config.toml to use them.\n"
+        );
+        assert!(hotkey_shortcuts(&cfg).is_empty());
     }
 
     #[test]

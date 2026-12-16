@@ -36,6 +36,7 @@ pub fn run() -> Result<(), iced::Error> {
             min_size: Some(Size::new(780.0, 520.0)),
             // Closing with unsaved changes asks first.
             exit_on_close_request: false,
+            #[cfg(unix)]
             platform_specific: iced::window::settings::PlatformSpecific {
                 application_id: "translate-settings".into(),
                 ..Default::default()
@@ -323,7 +324,9 @@ struct App {
     /// Last action's result, shown in the footer.
     notice: Option<(Tone, String)>,
     /// The user's Hyprland binds for translate (Overview), and their file.
+    #[cfg(unix)]
     shortcuts: Vec<crate::shortcuts::Entry>,
+    #[cfg(unix)]
     shortcuts_file: Option<PathBuf>,
 }
 
@@ -360,11 +363,27 @@ impl App {
             close_after_save: false,
             confirm_close: false,
             notice: None,
+            #[cfg(unix)]
             shortcuts: crate::shortcuts::entries(),
+            #[cfg(unix)]
             shortcuts_file: crate::shortcuts::config_file(),
         };
         app.load_from(cfg, warning);
-        (app, Task::perform(daemon::fetch_status(), Message::StatusLoaded))
+        let status = Task::perform(daemon::fetch_status(), Message::StatusLoaded);
+        // Started from a hotkey or the tray, the window would open behind
+        // the game.
+        #[cfg(windows)]
+        let status = Task::batch([
+            status,
+            iced::window::latest().then(|id| match id {
+                Some(id) => iced::window::raw_id::<Message>(id).then(|hwnd| {
+                    crate::sys::ask_foreground(hwnd);
+                    Task::none()
+                }),
+                None => Task::none(),
+            }),
+        ]);
+        (app, status)
     }
 
     /// (Re)initialize everything editable from `cfg` + secrets.toml.
@@ -504,8 +523,11 @@ impl App {
 
             Message::PollStatus => {
                 // Cheap: re-parsed only when the Hyprland config changed.
-                self.shortcuts = crate::shortcuts::entries();
-                self.shortcuts_file = crate::shortcuts::config_file();
+                #[cfg(unix)]
+                {
+                    self.shortcuts = crate::shortcuts::entries();
+                    self.shortcuts_file = crate::shortcuts::config_file();
+                }
                 if !self.status_inflight {
                     self.status_inflight = true;
                     return Task::perform(daemon::fetch_status(), Message::StatusLoaded);
@@ -530,6 +552,10 @@ impl App {
                 }
             }
             Message::SetDubMode(mode) => {
+                if !crate::dub::supported() {
+                    self.note(Tone::Warn, crate::dub::UNSUPPORTED);
+                    return Task::none();
+                }
                 if !self.daemon.running() {
                     self.note(Tone::Warn, "Start translate first: dubbing is set per running session.");
                     return Task::none();
@@ -791,18 +817,8 @@ impl App {
             },
             Message::OpenFolder(dir) => {
                 let _ = std::fs::create_dir_all(&dir);
-                match std::process::Command::new("xdg-open")
-                    .arg(&dir)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    // Reap it so it doesn't linger as a zombie.
-                    Ok(mut child) => {
-                        std::thread::spawn(move || child.wait());
-                    }
-                    Err(e) => self.note(Tone::Bad, format!("Couldn't open the folder: {e}")),
+                if let Err(e) = crate::sys::open_path(&dir) {
+                    self.note(Tone::Bad, format!("Couldn't open the folder: {e}"));
                 }
             }
 
@@ -1053,6 +1069,21 @@ impl App {
     }
 
     fn page(&self) -> Element<'_, Message> {
+        let page = self.page_of_section();
+        if !self.locked() {
+            return page;
+        }
+        let what = match self.section {
+            Section::Subtitles => "Voice subtitles aren't supported on Windows yet.",
+            _ => crate::dub::UNSUPPORTED,
+        };
+        let page = column![ui::banner(Tone::Warn, ui::label(what)), page].spacing(ui::PAGE_SPACING);
+        // Shown, but nothing on it reacts: every message becomes "stay here".
+        let here = self.section;
+        Element::from(page).map(move |_| Message::Nav(here))
+    }
+
+    fn page_of_section(&self) -> Element<'_, Message> {
         match self.section {
             Section::Overview => self.page_overview(),
             Section::Overlay => self.page_overlay(),

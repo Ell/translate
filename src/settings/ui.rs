@@ -142,14 +142,15 @@ pub fn field<'a>(
         .into()
 }
 
-/// A whole-width toggle setting with an explanation underneath.
+/// A whole-width toggle setting with an explanation underneath. No `msg`
+/// = greyed out.
 pub fn switch<'a>(
     on: bool,
     name: &'a str,
     explain: Option<&'a str>,
-    msg: impl Fn(bool) -> Message + 'a,
+    msg: Option<impl Fn(bool) -> Message + 'a>,
 ) -> Element<'a, Message> {
-    let t = iced::widget::toggler(on).label(name).text_size(LABEL_SIZE).on_toggle(msg).spacing(10);
+    let t = iced::widget::toggler(on).label(name).text_size(LABEL_SIZE).on_toggle_maybe(msg).spacing(10);
     match explain {
         Some(h) => column![t, container(help(h)).padding(iced::Padding { left: 46.0, ..Default::default() })]
             .spacing(2)

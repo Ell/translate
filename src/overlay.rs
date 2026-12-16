@@ -34,7 +34,7 @@
 // into free space). Name plates stay one line, widened to fit.
 
 use crate::dub::{self, DubMode};
-use crate::platform::{self, Output};
+use crate::platform::{self, Output, surface};
 use crate::{audio, autoregion, cast, config, decide, identity, ipc, ocr, textsel, translate, tray};
 use arc_swap::ArcSwap;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -44,61 +44,59 @@ use iced::widget::text::Wrapping;
 use iced::widget::{Space, Stack, column, container, mouse_area, row, text};
 use iced::window::Id as WindowId;
 use iced::{Background, Border, Color, Element, Event, Length, Padding, Point, Subscription, Task, Theme};
-use iced_layershell::actions::ActionCallback;
-use iced_layershell::daemon;
-use iced_layershell::reexport::{Anchor, KeyboardInteractivity, Layer, NewLayerShellSettings, OutputOption};
-use iced_layershell::settings::{LayerShellSettings, StartMode};
-use iced_layershell::to_layer_message;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
+// Layer-shell (Wayland) only; the twin is all no-ops.
+#[cfg(unix)]
+mod layer;
+#[cfg(windows)]
+#[path = "overlay/no_layer.rs"]
+mod layer;
+// The windowed overlay where X11 and Windows differ.
+#[cfg(unix)]
+#[path = "overlay/os_unix.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "overlay/os_win32.rs"]
+mod os;
+
 const MIN_W: i32 = 160;
 const MIN_H: i32 = 100;
 const NAMESPACE: &str = "translate-overlay";
+/// Set (Windows) when the daemon chose ICED_BACKEND itself rather than
+/// the user, so the settings window it launches gets the default renderer.
+pub const RENDERER_DEFAULTED: &str = "TRANSLATE_RENDERER_DEFAULTED";
 
 /// Global logical rect: x, y, w, h.
 type Rect = (i32, i32, u32, u32);
 
-/// The overlay surface is an X11 window rather than a layer surface.
-fn on_x11() -> bool {
-    platform::get().name() == "x11"
+/// The overlay surface is a plain window (X11, Windows) rather than a
+/// layer surface.
+fn windowed() -> bool {
+    surface::kind() == surface::Kind::Window
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = config::load();
     dub::configure(&cfg.dub);
     autoregion::set_source_language(&cfg.ocr.language);
+    os::apply_hotkeys(&cfg.hotkeys);
     install_config(cfg);
     // Load OCR + MT now so the first capture doesn't pay for it.
     preload_backends(false);
     start_mt_thread();
     start_dub_thread();
     start_decide_janitor();
-    if on_x11() {
+    if windowed() {
         // No initial window: App opens its own.
-        iced::daemon(App::new, App::update, App::view)
-            .title(|_: &App, _| NAMESPACE.to_string())
-            .style(App::style)
-            .subscription(App::subscription)
-            .run()?;
+        os::run_windowed()?;
         return Ok(());
     }
-    daemon(App::new, App::namespace, App::update, App::view)
-        .style(App::style)
-        .subscription(App::subscription)
-        .layer_settings(LayerShellSettings {
-            // No initial surface: App opens its own on the right output.
-            start_mode: StartMode::Background,
-            anchor: Anchor::Top | Anchor::Left,
-            layer: Layer::Overlay,
-            keyboard_interactivity: KeyboardInteractivity::None,
-            ..Default::default()
-        })
-        .run()?;
-    Ok(())
+    layer::run()
 }
 
 /// Live config. ArcSwap so readers are lock-free; `translate reload`
@@ -236,8 +234,8 @@ struct App {
     /// screen doesn't show them (see `capture_screen`).
     blank: bool,
     /// X11: the X id of `surface` (None until it has opened) and the shape
-    /// last applied to it.
-    xid: Option<u32>,
+    /// last applied to it. (Windows: the HWND.)
+    xid: Option<u64>,
     x11_shape: Option<X11Shape>,
     /// Output `surface` is on; margins are relative to its origin.
     output: Option<Output>,
@@ -286,7 +284,7 @@ struct App {
     current_profile: Option<String>,
 }
 
-#[to_layer_message(multi)]
+#[cfg_attr(unix, iced_layershell::to_layer_message(multi))]
 #[derive(Debug, Clone)]
 enum Message {
     /// Unhandled pointer/window event from one of our surfaces.
@@ -380,10 +378,6 @@ impl App {
         (app, open)
     }
 
-    fn namespace() -> String {
-        String::from(NAMESPACE)
-    }
-
     fn subscription(&self) -> Subscription<Message> {
         let poll_ms = cfg().behavior.poll_interval_ms;
         let mut subs: Vec<Subscription<Message>> = vec![
@@ -396,6 +390,7 @@ impl App {
             Subscription::run(ipc_subscription),
             Subscription::run(render_updates_subscription),
             Subscription::run(platform_events),
+            os::window_events(),
         ];
         if poll_ms > 0 && self.mode == OverlayMode::Active && !self.paused {
             subs.push(
@@ -419,7 +414,7 @@ impl App {
         // selectable, so it follows the layout. Never the case with
         // `select-text` off, where the region is set as it always was.
         let sent = self.region_sent.take();
-        if !on_x11() && self.selectable_rects() != *self.input_boxes.borrow() {
+        if !windowed() && self.selectable_rects() != *self.input_boxes.borrow() {
             let region = self.input_region();
             self.region_sent.set(false);
             // After a region `handle` sent in this update, which was made
@@ -437,8 +432,8 @@ impl App {
     fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::StartDrag(kind) => {
-                let press_screen = if on_x11() {
-                    platform::x11::pointer().map(|p| (p, (self.margin_left, self.margin_top)))
+                let press_screen = if windowed() {
+                    surface::pointer().map(|p| (p, (self.margin_left, self.margin_top)))
                 } else {
                     None
                 };
@@ -471,6 +466,7 @@ impl App {
             }
             // Only the live surface; a retiring one is about to go away.
             Message::IcedEvent(id, Event::Mouse(e)) if Some(id) == self.surface => self.on_mouse(e),
+            Message::IcedEvent(id, Event::Window(iced::window::Event::Rescaled(s))) => self.rescaled(id, s),
             Message::IcedEvent(..) => Task::none(),
             Message::Ipc(req) => self.on_ipc(req),
             Message::Translated(update) => self.on_render_update(update),
@@ -532,14 +528,15 @@ impl App {
                 }
             }
             Message::Outputs(outputs, then) => self.on_outputs(outputs, then),
-            Message::SurfaceOpened(id) if Some(id) == self.surface && on_x11() => {
+            Message::SurfaceOpened(id) if Some(id) == self.surface && windowed() => {
                 iced::window::raw_id::<Message>(id).map(move |raw| Message::XWindow(id, raw))
             }
             Message::XWindow(id, raw) => {
                 if Some(id) == self.surface {
                     // `update` applies the shape next.
-                    self.xid = Some(raw as u32);
+                    self.xid = Some(raw);
                     self.x11_shape = None;
+                    return self.window_ready(id, raw);
                 }
                 Task::none()
             }
@@ -549,7 +546,7 @@ impl App {
             }
             Message::Raise => {
                 if let Some(xid) = self.xid {
-                    platform::x11::raise(xid);
+                    surface::raise(xid);
                 }
                 Task::none()
             }
@@ -585,6 +582,8 @@ impl App {
             }
             Message::MonitorsChanged => lookup_outputs(AfterOutputs::Check),
             Message::LandedOn(id, monitors) => self.on_landed(id, monitors),
+            // Layer-shell actions (unix only), which iced_layershell handles.
+            #[allow(unreachable_patterns)]
             _ => Task::none(),
         }
     }
@@ -763,6 +762,7 @@ impl App {
                     "translate: config reloaded from {}",
                     config::config_path().display()
                 );
+                os::apply_hotkeys(&new.hotkeys);
                 let applied = self.apply_new_config(new);
                 Task::batch([applied, self.input_region()])
             }
@@ -843,6 +843,12 @@ impl App {
                 Task::none()
             }
             Dub(Some(mode)) => {
+                if mode != DubMode::Off && !dub::supported() {
+                    if let Some(reply) = reply {
+                        reply.err(dub::UNSUPPORTED);
+                    }
+                    return Task::none();
+                }
                 self.set_dub_mode(mode);
                 Task::none()
             }
@@ -903,6 +909,7 @@ impl App {
                         name,
                         config::profile_path(&name).display()
                     );
+                    // Hotkeys stay those of config.toml: they are global.
                     let applied = self.apply_new_config(new);
                     // Names and context belong to the previous game.
                     dub_stop();
@@ -923,6 +930,7 @@ impl App {
                 if self.audio_want.is_some() {
                     stop_audio_for_exit();
                 }
+                tray::shutdown();
                 std::process::exit(0)
             }
         }
@@ -1088,6 +1096,11 @@ impl App {
         if mode == old {
             return;
         }
+        // Can't play here: stays Off, so nothing is ever sent.
+        if mode != DubMode::Off && !dub::supported() {
+            eprintln!("translate: {}", dub::UNSUPPORTED);
+            return;
+        }
         if mode == DubMode::Off {
             dub_stop();
         }
@@ -1231,7 +1244,7 @@ impl App {
         ));
         // Dubbing on (cloud TTS) shows in the label: "TL dub".
         let dub_mark = if dub_mode == DubMode::Off { "" } else { " dub" };
-        serde_json::json!({
+        let mut status = serde_json::json!({
             "running": true,
             "mode": mode,
             "paused": paused,
@@ -1252,8 +1265,9 @@ impl App {
             "text": format!("TL{dub_mark}"),
             "tooltip": tooltip,
             "class": class,
-        })
-        .to_string()
+        });
+        os::extend_status(&mut status);
+        status.to_string()
     }
 
     /// Global rect of the overlay. Without a known output (lookup failed),
@@ -1332,7 +1346,7 @@ impl App {
                 // close doesn't always reach us (iced_layershell drops it
                 // when the output goes first): notice the monitor is gone.
                 // (An X11 window isn't tied to a monitor.)
-                let gone = !on_x11()
+                let gone = !windowed()
                     && self.surface.is_some()
                     && self
                         .output
@@ -1466,7 +1480,7 @@ impl App {
         let same_output = target.as_ref().map(|o| &o.name) == self.output.as_ref().map(|o| &o.name);
         match self.surface {
             // One X11 window goes anywhere; margins are from `target` now.
-            Some(id) if on_x11() => {
+            Some(id) if windowed() => {
                 self.output = target;
                 self.move_resize(id, true, true)
             }
@@ -1477,29 +1491,16 @@ impl App {
 
     /// Apply the current size and/or position to surface `id`.
     fn move_resize(&self, id: WindowId, size: bool, position: bool) -> Task<Message> {
-        let mut tasks: Vec<Task<Message>> = Vec::new();
-        if on_x11() {
-            let (gx, gy, gw, gh) = self.global_rect();
-            if size {
-                tasks.push(iced::window::resize(id, iced::Size::new(gw as f32, gh as f32)));
-            }
-            if position {
-                tasks.push(iced::window::move_to(id, Point::new(gx as f32, gy as f32)));
-            }
-            return Task::batch(tasks);
+        if windowed() {
+            return self.place_window(id, size, position);
         }
+        let mut tasks: Vec<Task<Message>> = Vec::new();
         if size {
-            tasks.push(Task::done(Message::SizeChange {
-                id,
-                size: (self.width as u32, self.height as u32),
-            }));
+            tasks.push(layer::size_change(id, (self.width as u32, self.height as u32)));
             tasks.push(self.input_region());
         }
         if position {
-            tasks.push(Task::done(Message::MarginChange {
-                id,
-                margin: (self.margin_top, 0, 0, self.margin_left),
-            }));
+            tasks.push(layer::margin_change(id, (self.margin_top, 0, 0, self.margin_left)));
         }
         Task::batch(tasks)
     }
@@ -1511,7 +1512,7 @@ impl App {
         // Its release would go to the old surface and be filtered out.
         self.drag = None;
         self.opened_once = true;
-        if on_x11() {
+        if windowed() {
             return self.open_x11_window(output);
         }
         let mut tasks = Vec::new();
@@ -1519,32 +1520,19 @@ impl App {
             if let Some(stale) = self.retiring.replace(old) {
                 tasks.push(close_surface(stale));
             }
-            tasks.push(Task::done(Message::SetInputRegion {
-                id: old,
-                callback: ActionCallback::new(|_| {}),
-            }));
+            tasks.push(layer::click_through(old));
         }
         let name = output.as_ref().map_or("(compositor's choice)", |o| o.name.as_str());
         eprintln!("translate: overlay surface on output {name}");
-        let settings = NewLayerShellSettings {
-            size: Some((self.width as u32, self.height as u32)),
-            layer: Layer::Overlay,
-            anchor: Anchor::Top | Anchor::Left,
-            // Ignore bars' exclusive zones: margins are from the output edge.
-            exclusive_zone: Some(-1),
-            margin: Some((self.margin_top, 0, 0, self.margin_left)),
-            // Never take keyboard focus from the game.
-            keyboard_interactivity: KeyboardInteractivity::None,
-            output_option: output
-                .as_ref()
-                .map_or(OutputOption::None, |o| OutputOption::OutputName(o.name.clone())),
-            events_transparent: false,
-            namespace: Some(NAMESPACE.to_string()),
-        };
         let id = WindowId::unique();
+        tasks.push(layer::new_surface(
+            id,
+            (self.width as u32, self.height as u32),
+            (self.margin_top, 0, 0, self.margin_left),
+            output.as_ref(),
+        ));
         self.surface = Some(id);
         self.output = output;
-        tasks.push(Task::done(Message::NewLayerShell { settings, id }));
         // Queued by iced_layershell until the surface exists.
         tasks.push(self.input_region());
         Task::batch(tasks)
@@ -1560,24 +1548,7 @@ impl App {
         }
         self.output = output;
         let (gx, gy, gw, gh) = self.global_rect();
-        // The shape (sync_x11_shape) is what keeps the game visible, so no
-        // compositing is needed. Where something does composite, the
-        // window is also see-through, for the boxes' own alpha.
-        let compositing = platform::x11::compositing();
-        eprintln!("translate: overlay window {gw}x{gh} at ({gx},{gy}), compositing: {compositing:?}");
-        let (id, open) = iced::window::open(iced::window::Settings {
-            size: iced::Size::new(gw as f32, gh as f32),
-            position: iced::window::Position::Specific(Point::new(gx as f32, gy as f32)),
-            decorations: false,
-            transparent: compositing != platform::x11::Compositing::None,
-            level: iced::window::Level::AlwaysOnTop,
-            exit_on_close_request: false,
-            platform_specific: iced::window::settings::PlatformSpecific {
-                application_id: NAMESPACE.to_string(),
-                override_redirect: true,
-            },
-            ..Default::default()
-        });
+        let (id, open) = iced::window::open(overlay_window_settings(gx, gy, gw, gh));
         self.surface = Some(id);
         self.xid = None;
         self.x11_shape = None;
@@ -1593,8 +1564,8 @@ impl App {
         if self.x11_shape.as_ref() == Some(&shape) {
             return;
         }
-        platform::x11::set_shape(xid, &shape.visible, &shape.input);
-        platform::x11::raise(xid);
+        surface::set_shape(xid, &shape.visible, &shape.input);
+        surface::raise(xid);
         self.x11_shape = Some(shape);
     }
 
@@ -1610,7 +1581,7 @@ impl App {
     }
 
     fn input_region(&self) -> Task<Message> {
-        if on_x11() {
+        if windowed() {
             return Task::none(); // part of the window shape (sync_x11_shape)
         }
         // Paused is drawn like Hidden: click-through everywhere.
@@ -1620,7 +1591,7 @@ impl App {
                 let boxes = self.selectable_rects();
                 self.input_boxes.replace(boxes.clone());
                 self.region_sent.set(true);
-                Task::done(input_region_msg(id, mode, self.width, self.height, boxes))
+                layer::input_region(id, mode, self.width, self.height, boxes)
             }
             None => Task::none(),
         }
@@ -1849,11 +1820,11 @@ impl App {
         let mut right = self.margin_left + self.width;
         let mut bottom = self.margin_top + self.height;
 
-        if on_x11() {
+        if windowed() {
             // Absolute: each moving edge is its press-time position plus
             // how far the pointer has travelled on screen since.
             let (Some(((px, py), (press_left, press_top))), Some((cx, cy))) =
-                (drag.press_screen, platform::x11::pointer())
+                (drag.press_screen, surface::pointer())
             else {
                 return Task::none();
             };
@@ -2008,7 +1979,7 @@ impl App {
         let fill = Length::Fill;
         // X11: only the border takes clicks (the window is shaped down to
         // it), so the middle isn't there to grab: the top edge moves.
-        let (top_kind, top_cursor) = if on_x11() {
+        let (top_kind, top_cursor) = if windowed() {
             (DragKind::Move, Interaction::Grab)
         } else {
             (DragKind::ResizeN, Interaction::ResizingVertically)
@@ -2534,25 +2505,56 @@ fn clip_rect((left, top, width, height): (f32, f32, f32, f32), w: i32, h: i32) -
 
 /// Destroy surface `id` (ours to close: a retired or orphaned one).
 fn close_surface(id: WindowId) -> Task<Message> {
-    if on_x11() { iced::window::close(id) } else { Task::done(Message::RemoveWindow(id)) }
+    if windowed() { iced::window::close(id) } else { layer::remove(id) }
 }
 
-/// The frame's `hit_border` ring takes the pointer, plus `boxes` (rects
-/// inside the surface: boxes whose text is being selected).
-fn input_region_msg(id: WindowId, mode: OverlayMode, w: i32, h: i32, boxes: Vec<(i32, i32, i32, i32)>) -> Message {
-    let hb = cfg().overlay.hit_border as i32;
-    Message::SetInputRegion {
-        id,
-        callback: ActionCallback::new(move |region| match mode {
-            OverlayMode::Hidden => {} // click-through everywhere
-            OverlayMode::FrameOnly | OverlayMode::Active => {
-                region.add(0, 0, w, h);
-                region.subtract(hb, hb, (w - 2 * hb).max(0), (h - 2 * hb).max(0));
-                for &(x, y, bw, bh) in &boxes {
-                    region.add(x, y, bw, bh);
-                }
-            }
-        }),
+/// The overlay window at global rect (gx, gy) gw x gh: an X11
+/// override-redirect window.
+#[cfg(unix)]
+fn overlay_window_settings(gx: i32, gy: i32, gw: u32, gh: u32) -> iced::window::Settings {
+    // The shape (sync_x11_shape) is what keeps the game visible, so no
+    // compositing is needed. Where something does composite, the
+    // window is also see-through, for the boxes' own alpha.
+    let compositing = platform::x11::compositing();
+    eprintln!("translate: overlay window {gw}x{gh} at ({gx},{gy}), compositing: {compositing:?}");
+    iced::window::Settings {
+        size: iced::Size::new(gw as f32, gh as f32),
+        position: iced::window::Position::Specific(Point::new(gx as f32, gy as f32)),
+        decorations: false,
+        transparent: compositing != platform::x11::Compositing::None,
+        level: iced::window::Level::AlwaysOnTop,
+        exit_on_close_request: false,
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: NAMESPACE.to_string(),
+            override_redirect: true,
+        },
+        ..Default::default()
+    }
+}
+
+/// The overlay window at global rect (gx, gy) gw x gh: a borderless
+/// topmost window, created hidden. surface::prepare shows it without
+/// taking focus (iced's own show would activate it), and os::window_ready
+/// puts it in place in physical px first.
+#[cfg(windows)]
+fn overlay_window_settings(gx: i32, gy: i32, gw: u32, gh: u32) -> iced::window::Settings {
+    eprintln!("translate: overlay window {gw}x{gh} at ({gx},{gy})");
+    iced::window::Settings {
+        size: iced::Size::new(gw as f32, gh as f32),
+        position: iced::window::Position::Specific(Point::new(gx as f32, gy as f32)),
+        visible: false,
+        resizable: false,
+        decorations: false,
+        transparent: false,
+        level: iced::window::Level::AlwaysOnTop,
+        exit_on_close_request: false,
+        platform_specific: iced::window::settings::PlatformSpecific {
+            drag_and_drop: false,
+            skip_taskbar: true,
+            undecorated_shadow: false,
+            corner_preference: iced::window::settings::platform::CornerPreference::DoNotRound,
+        },
+        ..Default::default()
     }
 }
 
@@ -3513,8 +3515,8 @@ fn ocr_stage(
     let snapshot = cfg();
     if snapshot.behavior.debug_dump_capture {
         // Private runtime dir only, never shared /tmp; no dump without it.
-        if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let _ = img.save(std::path::Path::new(&dir).join("translate-capture.png"));
+        if let Some(dir) = crate::sys::runtime_dir() {
+            let _ = img.save(dir.join("translate-capture.png"));
         }
     }
 
@@ -5555,7 +5557,7 @@ fn make_room_for_llm(model_path: &str) {
 
 /// Free VRAM on the first GPU (MiB). Blocking (nvidia-smi): helper threads.
 fn query_vram_free() -> Option<u64> {
-    let out = std::process::Command::new("nvidia-smi")
+    let out = crate::sys::quiet_command("nvidia-smi")
         .args(["--query-gpu=memory.free", "--format=csv,noheader,nounits"])
         .stderr(std::process::Stdio::null())
         .output()
@@ -5867,7 +5869,7 @@ fn vram_mib() -> Option<u64> {
 }
 
 fn query_vram() -> Option<u64> {
-    let out = std::process::Command::new("nvidia-smi")
+    let out = crate::sys::quiet_command("nvidia-smi")
         .args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"])
         .stderr(std::process::Stdio::null())
         .output()

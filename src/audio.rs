@@ -9,6 +9,10 @@
 //! timings. Our own dub playback is never transcribed: capture that can
 //! hear it (a monitor) is dropped while it plays.
 
+#[cfg(unix)]
+mod capture;
+#[cfg(windows)]
+#[path = "audio/capture_win32.rs"]
 mod capture;
 mod vad;
 mod whisper;
@@ -169,6 +173,9 @@ pub fn start(
     cfg: &config::Audio,
     on_utterance: Box<dyn Fn(String) + Send + Sync>,
 ) -> Result<AudioHandle> {
+    if cfg!(windows) {
+        bail!("Voice subtitles aren't supported on Windows yet.");
+    }
     start_inner(
         cfg,
         Box::new(move |h: Heard| {
@@ -391,6 +398,9 @@ fn is_noise_char(c: char) -> bool {
 /// rate/channels; first SECONDS only if given) or SECONDS (default 30) of
 /// live capture, printing each utterance with timings to stdout.
 pub fn debug_cli(args: &[String]) -> Result<()> {
+    if cfg!(windows) {
+        bail!("Voice subtitles aren't supported on Windows yet.");
+    }
     let mut secs: Option<f32> = None;
     let mut wav: Option<&str> = None;
     for a in args {

@@ -58,6 +58,72 @@ pub enum F {
     ApiBase,
     /// [glossary]: problems only; the text is `Form::glossary`.
     Glossary,
+    // [hotkeys]
+    #[cfg(windows)]
+    Hotkey(Hk),
+}
+
+/// One `[hotkeys]` entry (Windows registers them itself; elsewhere the
+/// desktop's own binds run the CLI).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Hk {
+    Select,
+    Auto,
+    Toggle,
+    Peek,
+    Capture,
+    SelectText,
+    CopyJp,
+    CopyEn,
+    Read,
+    DubToggle,
+}
+
+#[cfg(windows)]
+impl Hk {
+    pub const ALL: [Hk; 10] = [
+        Hk::Select,
+        Hk::Auto,
+        Hk::Toggle,
+        Hk::Peek,
+        Hk::Capture,
+        Hk::SelectText,
+        Hk::CopyJp,
+        Hk::CopyEn,
+        Hk::Read,
+        Hk::DubToggle,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Hk::Select => "Select a region",
+            Hk::Auto => "Find the dialogue box",
+            Hk::Toggle => "Show or hide the overlay",
+            Hk::Peek => "Peek at the original",
+            Hk::Capture => "Capture now",
+            Hk::SelectText => "Select text with the mouse",
+            Hk::CopyJp => "Copy the Japanese",
+            Hk::CopyEn => "Copy the English",
+            Hk::Read => "Read the line aloud",
+            Hk::DubToggle => "Dubbing on or off",
+        }
+    }
+
+    fn slot(self, h: &mut config::Hotkeys) -> &mut String {
+        match self {
+            Hk::Select => &mut h.select,
+            Hk::Auto => &mut h.auto,
+            Hk::Toggle => &mut h.toggle,
+            Hk::Peek => &mut h.peek,
+            Hk::Capture => &mut h.capture,
+            Hk::SelectText => &mut h.select_text,
+            Hk::CopyJp => &mut h.copy_jp,
+            Hk::CopyEn => &mut h.copy_en,
+            Hk::Read => &mut h.read,
+            Hk::DubToggle => &mut h.dub_toggle,
+        }
+    }
 }
 
 /// On/off settings.
@@ -72,6 +138,8 @@ pub enum B {
     DecideVision,
     DecideEmotion,
     DecideScreenGate,
+    #[cfg(windows)]
+    HotkeysEnabled,
 }
 
 /// Slider settings.
@@ -108,6 +176,8 @@ impl F {
             AsrModel | VadModel | AudioSource => Section::Subtitles,
             ApiBase => Section::Voice,
             DecideModelDir | DecideCacheDir | DecideMaxPixels | DecideIdle => Section::Decide,
+            #[cfg(windows)]
+            Hotkey(_) => Section::Overview,
         }
     }
 
@@ -128,6 +198,8 @@ impl B {
             B::DecideEnabled | B::DecideVision | B::DecideEmotion | B::DecideScreenGate => {
                 Section::Decide
             }
+            #[cfg(windows)]
+            B::HotkeysEnabled => Section::Overview,
         }
     }
 }
@@ -259,6 +331,14 @@ impl Form {
             f.choices.insert(k, v);
         }
         f.glossary = glossary_to_text(&c.glossary);
+        #[cfg(windows)]
+        {
+            let mut keys = c.hotkeys.clone();
+            for hk in Hk::ALL {
+                f.text.insert(F::Hotkey(hk), std::mem::take(hk.slot(&mut keys)));
+            }
+            f.flags.insert(B::HotkeysEnabled, c.hotkeys.enabled);
+        }
         f
     }
 
@@ -473,6 +553,9 @@ impl Form {
             p.errors.insert(F::ApiBase, e);
         }
 
+        #[cfg(windows)]
+        self.build_hotkeys(&mut p, &mut c);
+
         // Model files: a missing file isn't fatal here (removable drive,
         // download still running) but the daemon would fail to load it.
         // "auto" may pick either language per game, so it needs both sets.
@@ -496,6 +579,32 @@ impl Form {
 
         let ok = p.errors.is_empty();
         (ok.then_some(c), p)
+    }
+
+    /// `[hotkeys]`: each key must parse and none may be used twice. Checked
+    /// even while switched off, so switching on later can't fail.
+    #[cfg(windows)]
+    fn build_hotkeys(&self, p: &mut Problems, c: &mut Config) {
+        c.hotkeys.enabled = self.flag(B::HotkeysEnabled);
+        let mut seen: Vec<(crate::hotkeys::Combo, Hk)> = Vec::new();
+        for hk in Hk::ALL {
+            let s = self.text(F::Hotkey(hk)).trim();
+            *hk.slot(&mut c.hotkeys) = s.to_string();
+            if s.is_empty() {
+                continue;
+            }
+            match crate::hotkeys::parse(s) {
+                Ok(combo) => match seen.iter().find(|(k, _)| *k == combo) {
+                    Some((_, other)) => {
+                        p.errors.insert(F::Hotkey(hk), format!("Already used for \"{}\"", other.label()));
+                    }
+                    None => seen.push((combo, hk)),
+                },
+                Err(e) => {
+                    p.errors.insert(F::Hotkey(hk), e);
+                }
+            }
+        }
     }
 }
 

@@ -1,15 +1,19 @@
 // Wayland-native JP game text overlay.
-// No args = daemon. With args = CLI to the daemon via $XDG_RUNTIME_DIR/translate.sock.
+// No args = daemon. With args = CLI to the daemon via $XDG_RUNTIME_DIR/translate.sock
+// (a named pipe on Windows, see ipc/win32.rs).
 
 mod audio;
 mod autoregion;
+#[cfg(unix)]
 mod capture;
+#[cfg(unix)]
 mod capture_toplevel;
 mod cast;
 mod cast_test;
 mod config;
 mod decide;
 mod dub;
+mod hotkeys;
 mod identity;
 mod ipc;
 mod model_download;
@@ -20,6 +24,7 @@ mod overlay;
 mod platform;
 mod settings;
 mod shortcuts;
+mod sys;
 mod textsel;
 mod translate;
 mod translate_llm;
@@ -30,18 +35,38 @@ use std::process::ExitCode;
 
 type CliResult = Result<(), Box<dyn std::error::Error>>;
 
-const USAGE: &str = "\
+// The help text, with Windows wording where the Linux text names Linux
+// tools. Picks the literal for this target, so `concat!` can use it.
+#[cfg(unix)]
+macro_rules! os_text {
+    (unix: $unix:literal, windows: $windows:literal $(,)?) => {
+        $unix
+    };
+}
+#[cfg(windows)]
+macro_rules! os_text {
+    (unix: $unix:literal, windows: $windows:literal $(,)?) => {
+        $windows
+    };
+}
+
+const USAGE: &str = concat!("\
 usage: translate [COMMAND]
 
+", os_text!(unix: "\
 Your keyboard shortcuts: `translate keys` (lists your Hyprland binds for
 these commands and suggests binds for the ones without a key).
-
+", windows: "\
+Your keyboard shortcuts: `translate keys` (lists the hotkeys set in the
+[hotkeys] section of config.toml).
+"), "
   (no command)            start the daemon (overlay + tray); if one is
                           already running, re-register its tray icon
 
 Daemon commands (* = starts the daemon if it isn't running):
-  select                * drag-select a region (slurp; built in on X11), then
-                          translate it
+", os_text!(unix: "  select                * drag-select a region (slurp; built in on X11), then
+", windows: "  select                * drag-select a region with the mouse, then
+"), "                          translate it
   auto                  * find the focused game window's dialogue box (watches
                           it for up to 6 s; whole window if none), then
                           translate it
@@ -88,21 +113,26 @@ Daemon commands (* = starts the daemon if it isn't running):
   quit                    stop the daemon
 
 Local commands:
-  keys                    your Hyprland shortcuts for translate, plus
+", os_text!(unix: "  keys                    your Hyprland shortcuts for translate, plus
                           ready-to-paste binds for the rest (also: shortcuts)
-  settings                settings window (also downloads models)
+", windows: "  keys                    your hotkeys for translate, from the [hotkeys]
+                          section of config.toml (also: shortcuts)
+"), "  settings                settings window (also downloads models)
   profiles                list profiles
-  status [--json]         daemon status and file locations; --json prints one
+", os_text!(unix: "  status [--json]         daemon status and file locations; --json prints one
                           line for a waybar custom module (return-type json)
-  log                     print the daemon log path
+", windows: "  status [--json]         daemon status and file locations; --json prints one
+                          line of JSON for scripts
+"), "  log                     print the daemon log path
   help                    this text
   version                 print the version
 
 Dev tools:
   test [--ocr-only] [IMAGE...]
                           offline OCR (+ translation) of images; backends
-                          load once (default /tmp/translate-ref.png)
-  test-poll [IMAGE]       OCR through synthetic overlay composites
+", os_text!(unix: "                          load once (default /tmp/translate-ref.png)
+", windows: "                          load once (default %TEMP%\\translate-ref.png)
+"), "  test-poll [IMAGE]       OCR through synthetic overlay composites
   test-llm                translation latency benchmark
   test-session            name-memory / context walkthrough (in-memory only)
   test-stream X,Y WxH [SECONDS]
@@ -122,7 +152,22 @@ Dev tools:
                           gameplay (OCR, translation, renames, gender); no
                           dubbing or network; casts go to a temp dir unless
                           --cast-dir. More: test-cast --help
-";
+");
+
+/// Default image for `test` and `test-poll`.
+#[cfg(unix)]
+fn default_ref_image() -> String {
+    "/tmp/translate-ref.png".to_string()
+}
+
+/// Default image for `test` and `test-poll`: %TEMP% is per user here.
+#[cfg(windows)]
+fn default_ref_image() -> String {
+    ipc::runtime_dir().join("translate-ref.png").display().to_string()
+}
+
+/// The `status` label for `ipc::endpoint()`, padded to the other labels.
+const ENDPOINT_LABEL: &str = if cfg!(windows) { "pipe:  " } else { "socket:" };
 
 fn run_select() -> CliResult {
     let Some(region) = platform::get().select_region().map_err(|e| format!("{e:#}"))? else {
@@ -515,6 +560,8 @@ fn fill_alpha(img: &mut image::RgbaImage, x: u32, y: u32, w: u32, h: u32, rgb: [
 // ---------------------------------------------------------------------------
 
 fn main() -> ExitCode {
+    sys::init_process();
+    #[cfg(unix)]
     reexec_with_absolute_argv0();
     // mistral.rs captures CUDA graphs lazily (first use of each batch shape);
     // a capture fails — and poisons the CUDA context — whenever another
@@ -527,29 +574,35 @@ fn main() -> ExitCode {
     // X11 works in pixels (capture, window geometry, the overlay's shape):
     // keep winit's logical px equal to them for the overlay window. The
     // settings window keeps the desktop's scale.
-    let settings = std::env::args().nth(1).is_some_and(|a| a == "settings");
-    const SCALE: &str = "WINIT_X11_SCALE_FACTOR";
-    const SCALE_IS_OURS: &str = "TRANSLATE_X11_SCALE_SET";
-    if settings {
-        // Opened from the daemon's tray: don't inherit its pixel scale.
-        if std::env::var_os(SCALE_IS_OURS).is_some() {
+    #[cfg(unix)]
+    {
+        let settings = std::env::args().nth(1).is_some_and(|a| a == "settings");
+        const SCALE: &str = "WINIT_X11_SCALE_FACTOR";
+        const SCALE_IS_OURS: &str = "TRANSLATE_X11_SCALE_SET";
+        if settings {
+            // Opened from the daemon's tray: don't inherit its pixel scale.
+            if std::env::var_os(SCALE_IS_OURS).is_some() {
+                // SAFETY: as above.
+                unsafe { std::env::remove_var(SCALE) };
+            }
+        } else if std::env::var_os(SCALE).is_none() {
             // SAFETY: as above.
-            unsafe { std::env::remove_var(SCALE) };
-        }
-    } else if std::env::var_os(SCALE).is_none() {
-        // SAFETY: as above.
-        unsafe {
-            std::env::set_var(SCALE, "1");
-            std::env::set_var(SCALE_IS_OURS, "1");
+            unsafe {
+                std::env::set_var(SCALE, "1");
+                std::env::set_var(SCALE_IS_OURS, "1");
+            }
         }
     }
     // The X11 backend inside a Wayland session (XWayland, see
     // platform::choose): the overlay has to be an X11 window, and the
     // window library goes for Wayland as long as this is set.
-    let daemon = std::env::args().len() == 1;
-    if daemon && platform::get().name() == "x11" && std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        // SAFETY: as above (choosing the backend starts no thread).
-        unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+    #[cfg(unix)]
+    {
+        let daemon = std::env::args().len() == 1;
+        if daemon && platform::get().name() == "x11" && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            // SAFETY: as above (choosing the backend starts no thread).
+            unsafe { std::env::remove_var("WAYLAND_DISPLAY") };
+        }
     }
     // Privacy: never install a log/tracing subscriber (no env_logger, no
     // mistralrs `.with_logging()`). iced_graphics trace-logs every rendered
@@ -569,6 +622,19 @@ fn main() -> ExitCode {
             eprintln!("translate: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Run a command the way the CLI would (`translate <command>`), for
+/// hotkeys. Output goes where the CLI's would (the daemon log).
+#[allow(dead_code)] // Called by the Windows hotkeys (hotkeys/win32.rs).
+pub(crate) fn run_command(command: &str) {
+    let args: Vec<String> = command.split_whitespace().map(String::from).collect();
+    if args.is_empty() {
+        return; // never start a second daemon
+    }
+    if let Err(e) = run(&args) {
+        eprintln!("translate: {e}");
     }
 }
 
@@ -603,13 +669,15 @@ fn run(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
             let ocr_only = args[1..].iter().any(|a| a == "--ocr-only");
             let mut paths: Vec<&str> =
                 args[1..].iter().map(String::as_str).filter(|a| *a != "--ocr-only").collect();
+            let default_ref = default_ref_image();
             if paths.is_empty() {
-                paths.push("/tmp/translate-ref.png");
+                paths.push(&default_ref);
             }
             run_test(&paths, ocr_only)?;
         }
         "test-poll" => {
-            let img_path = args.get(1).map(String::as_str).unwrap_or("/tmp/translate-ref.png");
+            let default_ref = default_ref_image();
+            let img_path = args.get(1).unwrap_or(&default_ref);
             run_test_poll(img_path)?;
         }
         "test-llm" => {
@@ -648,7 +716,7 @@ fn run(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 if let Some(Ok(json)) = ipc::query_status() {
                     print_live_status(&json);
                 }
-                println!("socket: {}", ipc::socket_path().display());
+                println!("{ENDPOINT_LABEL} {}", ipc::endpoint());
                 println!("log:    {}", ipc::log_path().display());
                 println!("config: {}", config::config_path().display());
                 println!("profiles in: {}", config::profiles_dir().display());
@@ -660,6 +728,12 @@ fn run(args: &[String]) -> Result<ExitCode, Box<dyn std::error::Error>> {
                 println!("daemon: not running");
                 println!("config: {}", config::config_path().display());
             }
+        }
+        // Nothing can be played here: refuse before anything is sent (and
+        // before a daemon is started for it).
+        "dub" if args.len() == 2 && matches!(args[1].as_str(), "manual" | "auto" | "toggle") && !dub::supported() => {
+            eprintln!("translate: {}", dub::UNSUPPORTED);
+            return Ok(ExitCode::FAILURE);
         }
         // `dub toggle` (for a bind): off → auto, manual/auto → off. The mode
         // lives in the daemon for this session only.
@@ -774,6 +848,7 @@ fn print_live_status(json: &str) {
 /// it search the cwd. Re-exec once with an absolute argv[0]; exec only
 /// returns on failure, in which case carry on as-is. Must run before any
 /// thread or fd exists.
+#[cfg(unix)]
 fn reexec_with_absolute_argv0() {
     use std::os::unix::process::CommandExt;
     let mut args = env::args_os();
@@ -798,13 +873,18 @@ fn run_daemon() -> Result<ExitCode, Box<dyn std::error::Error>> {
         Ok(false) => {
             // Daemon up: nudge the tray in case bar started after the daemon.
             println!("translate: daemon already running");
-            println!("  socket: {}", ipc::socket_path().display());
+            println!("  {ENDPOINT_LABEL} {}", ipc::endpoint());
             println!("  log:    {}", ipc::log_path().display());
             println!("  re-registering tray…");
             if let Err(e) = ipc::send_cli("ensure-tray") {
                 eprintln!("  failed to send ensure-tray: {e}");
             }
-            println!("  tip: `translate quit && translate` for a clean restart");
+            if cfg!(windows) {
+                // Windows PowerShell 5.1 has no `&&`.
+                println!("  tip: run `translate quit`, then `translate`, for a clean restart");
+            } else {
+                println!("  tip: `translate quit && translate` for a clean restart");
+            }
             Ok(ExitCode::SUCCESS)
         }
         // Bail before any window exists: an overlay without a socket

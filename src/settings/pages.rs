@@ -48,6 +48,7 @@ const DEFAULT_MODES: [(&str, &str); 3] = [
 type El<'a> = Element<'a, Message>;
 
 /// Monospace reads larger than the UI font: one step smaller.
+#[cfg(unix)]
 const LABEL_MONO: f32 = ui::LABEL_SIZE - 1.0;
 
 impl App {
@@ -59,9 +60,15 @@ impl App {
         self.problems.warnings.get(&f)
     }
 
+    /// Windows has no dubbing or voice subtitles yet: those pages are shown
+    /// greyed out, and `App::page` stops anything on them from reacting.
+    pub(super) fn locked(&self) -> bool {
+        cfg!(windows) && matches!(self.section, Section::Voice | Section::Cast | Section::Subtitles)
+    }
+
     fn input(&self, f: F, placeholder: &str) -> iced::widget::TextInput<'_, Message> {
         text_input(placeholder, self.form.text(f))
-            .on_input(move |s| Message::Text(f, s))
+            .on_input_maybe((!self.locked()).then_some(move |s| Message::Text(f, s)))
             .padding(ui::INPUT_PADDING)
             .size(ui::LABEL_SIZE)
     }
@@ -111,7 +118,7 @@ impl App {
             button(text("Browse…").size(ui::LABEL_SIZE))
                 .style(button::secondary)
                 .padding([6, 12])
-                .on_press(Message::Browse(f)),
+                .on_press_maybe((!self.locked()).then_some(Message::Browse(f))),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -138,7 +145,8 @@ impl App {
     }
 
     fn flag<'a>(&'a self, b: B, name: &'a str, help: Option<&'a str>) -> El<'a> {
-        ui::switch(self.form.flag(b), name, help, move |v| Message::Flag(b, v))
+        let msg = move |v| Message::Flag(b, v);
+        ui::switch(self.form.flag(b), name, help, (!self.locked()).then_some(msg))
     }
 
     fn choice_field<'a>(&'a self, c: C, name: &'a str, help: Option<&'a str>, opts: Vec<Opt>) -> El<'a> {
@@ -211,28 +219,41 @@ impl App {
             ],
             DaemonState::Stopped => vec![
                 ui::label("translate isn't running.").into(),
-                ui::help(
+                ui::help(if cfg!(windows) {
+                    // The hotkeys belong to the running translate, so they can't start it.
+                    "Start it with `translate`. Settings you save here are used the next time it starts."
+                } else {
                     "Start it with `translate` (or your keybind). Settings you save here are used \
-                     the next time it starts.",
-                )
+                     the next time it starts."
+                })
                 .into(),
             ],
             DaemonState::Unknown => vec![ui::help("Checking…").into()],
             DaemonState::Error(e) => vec![
                 ui::tone(format!("translate is running but didn't answer: {e}"), Tone::Bad).into(),
-                ui::help("If this keeps happening: `translate quit && translate`.").into(),
+                ui::help(if cfg!(windows) {
+                    "If this keeps happening, run `translate quit` and then `translate`."
+                } else {
+                    "If this keeps happening: `translate quit && translate`."
+                })
+                .into(),
             ],
         };
+        #[cfg(unix)]
+        let keys = self.shortcuts_card();
+        #[cfg(windows)]
+        let keys = self.hotkeys_card();
         column![
             ui::card("translate", Some("Live status; refreshes every few seconds."), body),
             self.dub_session_card(),
-            self.shortcuts_card(),
+            keys,
         ]
         .spacing(ui::PAGE_SPACING)
         .into()
     }
 
     /// The user's Hyprland binds for translate (read-only).
+    #[cfg(unix)]
     fn shortcuts_card(&self) -> El<'_> {
         // Keys column: as wide as the longest hint (monospace ≈ 0.6 em).
         let chars = self.shortcuts.iter().map(|e| e.hint().chars().count()).max().unwrap_or(0);
@@ -270,6 +291,49 @@ impl App {
         ui::card("Shortcuts", Some("Your keyboard shortcuts for translate."), body)
     }
 
+    /// `[hotkeys]`: the keys translate registers with Windows.
+    #[cfg(windows)]
+    fn hotkeys_card(&self) -> El<'_> {
+        use form::Hk;
+        let mut body: Vec<El<'_>> = vec![self.flag(
+            B::HotkeysEnabled,
+            "Use these hotkeys",
+            Some("They work while another window has focus."),
+        )];
+        for hk in Hk::ALL {
+            let help = match hk {
+                Hk::Peek => Some("Hold the keys down. The translations hide until you let go."),
+                Hk::Read | Hk::DubToggle => Some("For dubbing, which doesn't work on Windows yet."),
+                _ => None,
+            };
+            let f = F::Hotkey(hk);
+            body.push(ui::field(hk.label(), help, self.input(f, "no key").width(ui::SHORT_INPUT * 1.6), self.err(f), None));
+        }
+        body.push(ui::help("Write keys like Ctrl+Alt+T. An empty field means no key.").into());
+        // The daemon registers the keys, so it is the one that knows which
+        // were refused. `failed()` here covers a registration in this process.
+        let mut failed = self.daemon.hotkeys_failed.clone();
+        for k in crate::hotkeys::failed() {
+            if !failed.contains(&k) {
+                failed.push(k);
+            }
+        }
+        if !failed.is_empty() {
+            body.push(
+                ui::tone(
+                    format!(
+                        "These keys don't work: {}. Another program has them, or they type a character on \
+                         your keyboard layout.",
+                        failed.join(", ")
+                    ),
+                    Tone::Warn,
+                )
+                .into(),
+            );
+        }
+        ui::card("Hotkeys", Some("Your keyboard shortcuts for translate."), body)
+    }
+
     fn dub_session_card(&self) -> El<'_> {
         let d = &self.daemon;
         let running = d.running();
@@ -280,7 +344,7 @@ impl App {
                 ("Manual", Message::SetDubMode("manual"), mode == "manual"),
                 ("Auto", Message::SetDubMode("auto"), mode == "auto"),
             ],
-            running && !self.dub_busy,
+            running && !self.dub_busy && crate::dub::supported(),
         );
         let explain = match mode {
             "manual" => {
@@ -294,7 +358,9 @@ impl App {
             _ => "Off: nothing is spoken and nothing is sent anywhere.",
         };
         let mut body: Vec<El<'_>> = vec![seg, ui::help(explain).into()];
-        if !running {
+        if !crate::dub::supported() {
+            body.push(ui::tone(crate::dub::UNSUPPORTED, Tone::Warn).into());
+        } else if !running {
             body.push(ui::tone("Start translate to switch dubbing on.", Tone::Warn).into());
         } else if d.dub.is_none() {
             body.push(
@@ -310,7 +376,11 @@ impl App {
             }
         }
         // (The Voice page shows the key status right below.)
-        if self.key.saved_hint.is_none() && !self.key.env_key && self.section != Section::Voice {
+        if self.key.saved_hint.is_none()
+            && !self.key.env_key
+            && self.section != Section::Voice
+            && crate::dub::supported()
+        {
             body.push(
                 row![
                     ui::tone("No ElevenLabs API key saved yet.", Tone::Warn),
@@ -345,7 +415,11 @@ impl App {
                 self.text_field(
                     F::InitialOutput,
                     "Monitor",
-                    Some("Connector name, e.g. DP-3. Empty = the focused monitor."),
+                    Some(if cfg!(windows) {
+                        "Monitor name, e.g. DISPLAY1. Empty = the focused monitor."
+                    } else {
+                        "Connector name, e.g. DP-3. Empty = the focused monitor."
+                    }),
                     "focused monitor",
                 ),
                 self.pair_field(
@@ -716,7 +790,7 @@ impl App {
                 &k.input,
             )
             .secure(true)
-            .on_input(|s| Message::KeyInput(SecretText(s)))
+            .on_input_maybe((!self.locked()).then_some(|s| Message::KeyInput(SecretText(s))))
             .on_submit_maybe(can_save_key.then_some(Message::SaveKey))
             .padding(ui::INPUT_PADDING)
             .size(ui::LABEL_SIZE)
@@ -1183,7 +1257,7 @@ impl App {
                 F::DecideCacheDir,
                 "Cache folder",
                 Some("Where the compressed weights are kept so later loads are quick."),
-                "default: ~/.cache/translate/clef",
+                if cfg!(windows) { "default: %LOCALAPPDATA%\\translate\\cache\\clef" } else { "default: ~/.cache/translate/clef" },
             ),
         ]);
         let model = ui::card("Model", None, model);
@@ -1238,7 +1312,11 @@ impl App {
                 self.text_field(
                     F::AudioSource,
                     "Audio source",
-                    Some("Part of a PipeWire node or app name to record, e.g. the game's. Empty = everything you hear."),
+                    Some(if cfg!(windows) {
+                        "Part of an app name to record, e.g. the game's. Empty = everything you hear."
+                    } else {
+                        "Part of a PipeWire node or app name to record, e.g. the game's. Empty = everything you hear."
+                    }),
                     "default output",
                 ),
             ],
@@ -1345,7 +1423,7 @@ impl App {
             None,
             vec![self.flag(
                 B::DebugDump,
-                "Save every capture to /tmp/translate-capture.png",
+                debug_dump_label(),
                 Some("For troubleshooting OCR. The image shows game text, so leave this off normally."),
             )],
         );
@@ -1449,6 +1527,22 @@ impl App {
         );
         column![debug, profiles, files, keys].spacing(ui::PAGE_SPACING).into()
     }
+}
+
+/// The debug dump's file. The daemon writes it to `sys::runtime_dir()`.
+/// The Linux wording is the old one, kept as it was.
+#[cfg(unix)]
+fn debug_dump_label() -> &'static str {
+    "Save every capture to /tmp/translate-capture.png"
+}
+
+#[cfg(windows)]
+fn debug_dump_label() -> &'static str {
+    static LABEL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| match crate::sys::runtime_dir() {
+        Some(dir) => format!("Save every capture to {}", dir.join("translate-capture.png").display()),
+        None => "Save every capture".to_string(),
+    });
+    LABEL.as_str()
 }
 
 /// The daemon's `decide` status word, for people.

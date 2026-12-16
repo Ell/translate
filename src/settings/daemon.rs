@@ -46,6 +46,10 @@ pub struct DaemonStatus {
     /// Local decision model: "off" | "loading" | "loaded"; None from a
     /// daemon without it.
     pub decide: Option<String>,
+    /// Hotkeys Windows refused to register in the daemon (taken by another
+    /// program), as written in `[hotkeys]`.
+    #[cfg(windows)]
+    pub hotkeys_failed: Vec<String>,
 }
 
 impl DaemonStatus {
@@ -121,6 +125,12 @@ fn parse_status(json: &str) -> DaemonStatus {
         speaking: b("speaking"),
         dub_chars: n("dub_chars"),
         decide: s("decide"),
+        #[cfg(windows)]
+        hotkeys_failed: v
+            .get("hotkeys_failed")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|k| k.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
     }
 }
 

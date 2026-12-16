@@ -23,6 +23,10 @@
 mod api;
 mod catalog;
 mod emotion;
+#[cfg(unix)]
+mod player;
+#[cfg(windows)]
+#[path = "dub/player_win32.rs"]
 mod player;
 
 use std::collections::{HashSet, VecDeque};
@@ -108,6 +112,15 @@ pub fn mode() -> DubMode {
     }
 }
 
+/// Whether dubbing can play on this OS. Where it can't, the mode stays Off
+/// (so nothing is ever sent).
+pub fn supported() -> bool {
+    cfg!(unix)
+}
+
+/// The answer to any request to switch dubbing on where it can't play.
+pub const UNSUPPORTED: &str = "Dubbing isn't supported on Windows yet.";
+
 /// The one gate: everything that sends data calls this first.
 fn gate() -> Result<()> {
     if mode() == DubMode::Off {
@@ -120,6 +133,9 @@ fn gate() -> Result<()> {
 /// HTTP client; switching on fetches the account's voice list in the
 /// background (once per key; that also opens the connection early).
 pub fn set_mode(m: DubMode) {
+    if m != DubMode::Off && !supported() {
+        return;
+    }
     let v = match m {
         DubMode::Off => OFF,
         DubMode::Manual => MANUAL,
@@ -775,6 +791,9 @@ pub fn debug_cli(args: &[String]) -> Result<()> {
             }
             _ => words.push(a.clone()),
         }
+    }
+    if !supported() {
+        bail!(UNSUPPORTED);
     }
     if !send {
         bail!("test-dub sends the text to ElevenLabs (cloud TTS, uses credits); add --send to confirm\n{USAGE}");

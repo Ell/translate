@@ -7,12 +7,20 @@
 // any other wlroots-style compositor (no window list), all three with the
 // Wayland capture protocols for pixels; and X11 (EWMH, RandR, Composite;
 // any window manager, or XWayland inside a Wayland session). `choose`
-// says which one a session gets. The overlay surface is overlay.rs's:
-// layer-shell, or an X11 window shaped through `x11::set_shape`.
+// says which one a session gets. On Windows there is one backend, Win32.
+// The overlay surface is overlay.rs's: layer-shell, or a plain window it
+// drives through `surface`.
 
+#[cfg(unix)]
 mod hyprland;
+pub mod surface;
+#[cfg(unix)]
 mod sway;
+#[cfg(unix)]
 mod wayland;
+#[cfg(windows)]
+pub mod win32;
+#[cfg(unix)]
 pub mod x11;
 
 use anyhow::{Result, anyhow, bail};
@@ -148,6 +156,7 @@ pub trait Platform: Send + Sync {
 }
 
 /// The backends, by the name `TRANSLATE_BACKEND` and the logs use.
+#[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
     Hyprland,
@@ -156,6 +165,7 @@ pub enum Backend {
     X11,
 }
 
+#[cfg(unix)]
 impl Backend {
     fn parse(name: &str) -> Option<Self> {
         Some(match name.trim().to_ascii_lowercase().as_str() {
@@ -171,6 +181,7 @@ impl Backend {
 /// What the generic backend needs from a Wayland compositor: a layer
 /// surface to draw on and screencopy to read the screen. (Per-window
 /// capture alone is no use without knowing where the windows are.)
+#[cfg(unix)]
 fn can_overlay(interfaces: &[String]) -> bool {
     let has = |name: &str| interfaces.iter().any(|i| i == name);
     has("zwlr_layer_shell_v1") && has("zwlr_screencopy_manager_v1")
@@ -185,6 +196,7 @@ fn can_overlay(interfaces: &[String]) -> bool {
 /// compositor with layer-shell and screencopy; and on one without them
 /// (GNOME, KDE, COSMIC), X11 through XWayland when there is an X
 /// display, which works for games that are X11 clients themselves.
+#[cfg(unix)]
 fn choose(
     env: &dyn Fn(&str) -> Option<String>,
     interfaces: &dyn Fn() -> Option<Vec<String>>,
@@ -220,6 +232,7 @@ fn choose(
 }
 
 /// The backend for this session (see `choose`). The first call decides.
+#[cfg(unix)]
 pub fn get() -> &'static dyn Platform {
     static PLATFORM: OnceLock<Box<dyn Platform>> = OnceLock::new();
     PLATFORM
@@ -237,6 +250,21 @@ pub fn get() -> &'static dyn Platform {
             }
         })
         .as_ref()
+}
+
+/// The backend for this session.
+#[cfg(windows)]
+pub fn get() -> &'static dyn Platform {
+    static PLATFORM: OnceLock<Box<dyn Platform>> = OnceLock::new();
+    PLATFORM.get_or_init(|| Box::new(win32::Win32::new())).as_ref()
+}
+
+/// Index of the window the user sees, given each candidate's overlap with
+/// the region in stacking order (bottom to top): the topmost one covering
+/// at least half as much as the best.
+pub(crate) fn pick_topmost(areas: &[i64]) -> Option<usize> {
+    let max = areas.iter().copied().max().filter(|&a| a > 0)?;
+    areas.iter().rposition(|&a| a * 2 >= max)
 }
 
 /// `translate test-stream X,Y WxH [seconds]`: pick the window under a
@@ -427,6 +455,7 @@ pub fn debug_platform_cli(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn the_session_environment_picks_the_backend() {
         let wlroots = || Some(vec!["zwlr_layer_shell_v1".to_string(), "zwlr_screencopy_manager_v1".to_string()]);
@@ -457,6 +486,18 @@ mod tests {
         assert_eq!(pick(&[X, ("TRANSLATE_BACKEND", "kde")], &|| None), Backend::X11);
         let env = |key: &str| (key == "TRANSLATE_BACKEND").then(|| "kde".to_string());
         assert!(choose(&env, &|| None).1.is_some());
+    }
+
+    #[test]
+    fn topmost_substantial_overlap_wins() {
+        // Bottom to top. A sliver of a window above doesn't steal the pick…
+        assert_eq!(pick_topmost(&[1000, 10]), Some(0));
+        // …but one covering at least half as much does.
+        assert_eq!(pick_topmost(&[1000, 500]), Some(1));
+        assert_eq!(pick_topmost(&[400, 1000, 499]), Some(1));
+        assert_eq!(pick_topmost(&[1000, 1000, 1000]), Some(2));
+        assert_eq!(pick_topmost(&[]), None);
+        assert_eq!(pick_topmost(&[0, 0]), None);
     }
 
     #[test]

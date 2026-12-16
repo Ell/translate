@@ -8,7 +8,7 @@
 // offending resource id, so replies go through `reply`/`check`, which keep
 // the error kind only.
 
-use super::{EVENT_TICK, Event, FOCUS_SETTLE, FrameEvent, FrameStream, MONITOR_SETTLE, Output, Platform, Window};
+use super::{EVENT_TICK, Event, FOCUS_SETTLE, FrameEvent, FrameStream, MONITOR_SETTLE, Output, Platform, Window, pick_topmost};
 use anyhow::{Result, anyhow, bail};
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -560,14 +560,6 @@ pub fn pointer() -> Option<(i32, i32)> {
     }
 }
 
-/// Index of the window the user sees, given each candidate's overlap with
-/// the region in stacking order (bottom to top): the topmost one covering
-/// at least half as much as the best.
-fn pick_topmost(areas: &[i64]) -> Option<usize> {
-    let max = areas.iter().copied().max().filter(|&a| a > 0)?;
-    areas.iter().rposition(|&a| a * 2 >= max)
-}
-
 /// One connection with the root window and atoms looked up.
 struct Session {
     conn: RustConnection,
@@ -912,18 +904,6 @@ fn check(cookie: Result<VoidCookie<'_, RustConnection>, ConnectionError>) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn topmost_substantial_overlap_wins() {
-        // Bottom to top. A sliver of a window above doesn't steal the pick…
-        assert_eq!(pick_topmost(&[1000, 10]), Some(0));
-        // …but one covering at least half as much does.
-        assert_eq!(pick_topmost(&[1000, 500]), Some(1));
-        assert_eq!(pick_topmost(&[400, 1000, 499]), Some(1));
-        assert_eq!(pick_topmost(&[1000, 1000, 1000]), Some(2));
-        assert_eq!(pick_topmost(&[]), None);
-        assert_eq!(pick_topmost(&[0, 0]), None);
-    }
 
     #[test]
     fn decodes_bgrx() {

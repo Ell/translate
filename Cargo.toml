@@ -10,26 +10,18 @@ publish = false
 
 [dependencies]
 iced = { version = "0.14", features = ["canvas", "tokio"] }
-iced_layershell = "0.18"
 iced_runtime = "0.14"
 # The renderer's paragraph type, for text selection (textsel.rs).
 iced_graphics = "0.14"
 tokio = { version = "1", features = ["net", "io-util", "rt", "macros", "sync", "time"] }
 futures = "0.3"
-wayland-client = "0.31"
-wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
-# X11 backend (src/platform/x11.rs). Same version as winit's copy.
-x11rb = { version = "0.13", features = ["composite", "randr", "shape"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 memmap2 = "0.9"
-nix = { version = "0.31", features = ["fs", "mman"] }
 anyhow = "1"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 directories = "6"
-ksni = { version = "0.3", features = ["blocking"] }
 arc-swap = "1"
 serde_json = "1"
 # Git-only release (crates.io stops at 0.8.1); pulls candle from git too.
@@ -48,7 +40,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 sha2 = "0.10"
 rfd = "0.17"
 tokio-util = { version = "0.7", features = ["io"] }
-libc = "0.2"
 # Audio subtitles (Whisper ASR). Same candle git rev as mistralrs v0.9.4
 # (keep in sync on upgrades), so nothing extra compiles; candle's CUDA
 # comes from the `cuda` feature below via mistralrs.
@@ -59,6 +50,58 @@ hound = "3.5"
 rubato = "0.16"
 # NFKC for cast name-plate keys; tokenizers already builds it.
 unicode-normalization-alignments = "0.1.12"
+
+# Wayland, X11 and the StatusNotifierItem tray: Linux (and other Unix)
+# only.
+[target.'cfg(unix)'.dependencies]
+iced_layershell = "0.18"
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+# X11 backend (src/platform/x11.rs). Same version as winit's copy.
+x11rb = { version = "0.13", features = ["composite", "randr", "shape"] }
+nix = { version = "0.31", features = ["fs", "mman"] }
+ksni = { version = "0.3", features = ["blocking"] }
+libc = "0.2"
+
+# 0.61 is already in the lock (sysinfo), so no new package. Features are
+# what the Win32 backend, overlay, pipe, tray and hotkeys use.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Security_Authorization_AppCapabilityAccess",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 default = []

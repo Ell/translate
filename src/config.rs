@@ -18,6 +18,10 @@ pub struct Config {
     pub audio: Audio,
     pub dub: Dub,
     pub decide: Decide,
+    /// Global hotkeys (Windows). Not written while at its defaults, so
+    /// Linux config files stay as they are.
+    #[serde(skip_serializing_if = "Hotkeys::is_unset")]
+    pub hotkeys: Hotkeys,
     /// Fixed JP → EN renderings (names, terms) the translator must use.
     /// Per profile, since profiles are whole config files. Takes priority
     /// over the learned in-memory name memory.
@@ -280,6 +284,54 @@ pub struct Audio {
     pub source: String,
 }
 
+/// Global hotkeys, one key combination per command ("Ctrl+Alt+T"; empty =
+/// no key). Windows only: on Linux the desktop's own binds run the CLI
+/// (`translate keys`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkeys {
+    pub enabled: bool,
+    pub select: String,
+    pub auto: String,
+    pub toggle: String,
+    /// Held: translations hidden while the keys are down.
+    pub peek: String,
+    pub capture: String,
+    pub select_text: String,
+    pub copy_jp: String,
+    pub copy_en: String,
+    pub read: String,
+    pub dub_toggle: String,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        // Ctrl+Alt: Win+T/A/Z/C are taken by the shell.
+        let key = |combo: &str| if cfg!(windows) { combo.to_string() } else { String::new() };
+        Self {
+            enabled: cfg!(windows),
+            select: key("Ctrl+Alt+T"),
+            auto: key("Ctrl+Alt+A"),
+            toggle: key("Ctrl+Alt+Shift+T"),
+            peek: key("Ctrl+Alt+Z"),
+            capture: key("Ctrl+Alt+C"),
+            select_text: String::new(),
+            copy_jp: String::new(),
+            copy_en: key("Ctrl+Alt+Shift+C"),
+            read: String::new(),
+            dub_toggle: String::new(),
+        }
+    }
+}
+
+impl Hotkeys {
+    /// Left out of a saved config: on Unix while at its (empty) defaults.
+    /// Windows always writes it, so the keys can be edited.
+    fn is_unset(&self) -> bool {
+        cfg!(unix) && *self == Self::default()
+    }
+}
+
 impl Default for Translation {
     fn default() -> Self {
         Self {
@@ -399,7 +451,6 @@ pub fn load_secrets() -> Secrets {
 /// Atomic 0600 write of secrets.toml.
 pub fn save_secrets(secrets: &Secrets) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     std::fs::create_dir_all(config_dir())?;
     let path = secrets_path();
     let tmp = config_dir().join(format!(".secrets.toml.tmp.{}", std::process::id()));
@@ -408,12 +459,7 @@ pub fn save_secrets(secrets: &Secrets) -> Result<()> {
         toml::to_string_pretty(secrets)?
     );
     let res = (|| -> Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
+        let mut f = crate::sys::private_file(&tmp)?;
         f.write_all(body.as_bytes())?;
         f.sync_all()?;
         std::fs::rename(&tmp, &path)?;
