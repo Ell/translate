@@ -1,0 +1,133 @@
+--- a/mistralrs-core/src/paged_attention/mod.rs
++++ b/mistralrs-core/src/paged_attention/mod.rs
+@@ -15,7 +15,7 @@
+ pub mod kv_cache_manager;
+ mod layers;
+ pub(crate) mod mm_prefix;
+-#[cfg(any(all(feature = "cuda", target_family = "unix"), feature = "metal"))]
++#[cfg(any(feature = "cuda", feature = "metal"))]
+ pub(crate) mod plan;
+ mod scales;
+ mod scheduler;
+--- a/mistralrs-core/src/pipeline/cuda_graph.rs
++++ b/mistralrs-core/src/pipeline/cuda_graph.rs
+@@ -463,6 +463,14 @@
+ pub(crate) fn prepare_fa3_decode_schedules(
+     metadata: &PagedAttentionInputMetadata,
+ ) -> candle_core::Result<()> {
++    // FA3 decode schedules exist only on unix builds (no FA3 on Windows).
++    #[cfg(not(target_family = "unix"))]
++    {
++        let _ = metadata;
++        Ok(())
++    }
++    #[cfg(target_family = "unix")]
++    {
+     let Some(flashinfer) = metadata.flashinfer.as_ref() else {
+         return Ok(());
+     };
+@@ -480,6 +488,7 @@
+             prepare.buffers.schedule(prepare.key)?,
+         )
+     })
++    }
+ }
+ 
+ /// One decode step, padded up to its graph batch bucket. Pad rows alias row 0 for reads and skip
+--- a/mistralrs-quant/src/rotary/ffi.rs
++++ b/mistralrs-quant/src/rotary/ffi.rs
+@@ -1,4 +1,4 @@
+-use core::ffi::{c_int, c_long, c_void};
++use core::ffi::{c_int, c_void};
+ 
+ extern "C" {
+     pub(crate) fn rotary_embedding(
+@@ -10,15 +10,15 @@
+         is_neox: c_int,
+ 
+         head_size: c_int,
+-        num_tokens: c_long,
++        num_tokens: i64,
+         rot_dim: c_int,
+         num_heads: c_int,
+         num_kv_heads: c_int,
+-        query_stride: c_long,
+-        key_stride: c_long,
++        query_stride: i64,
++        key_stride: i64,
+ 
+         dtype: u32,
+-        stream: c_long,
++        stream: i64,
+     );
+ 
+     pub(crate) fn rotary_embedding_positions(
+@@ -31,15 +31,15 @@
+         is_neox: c_int,
+ 
+         head_size: c_int,
+-        num_tokens: c_long,
++        num_tokens: i64,
+         rot_dim: c_int,
+         seq_len: c_int,
+         num_heads: c_int,
+         num_kv_heads: c_int,
+-        query_stride: c_long,
+-        key_stride: c_long,
++        query_stride: i64,
++        key_stride: i64,
+ 
+         dtype: u32,
+-        stream: c_long,
++        stream: i64,
+     );
+ }
+--- a/mistralrs-quant/src/rotary/mod.rs
++++ b/mistralrs-quant/src/rotary/mod.rs
+@@ -889,7 +889,7 @@
+         CpuStorage, DType, InplaceOp3, Layout, MetalStorage, Result, Storage, Tensor,
+     };
+     use half::{bf16, f16};
+-    use std::ffi::{c_int, c_long};
++    use std::ffi::c_int;
+ 
+     use crate::utils::{slice_ptr_mut_on_stream, slice_ptr_on_stream};
+ 
+@@ -1003,7 +1003,7 @@
+         };
+ 
+         let neox = if is_neox { 1 } else { 0 };
+-        let stream = stream.cu_stream() as c_long;
++        let stream = stream.cu_stream() as i64;
+         let internal_type = rotary_dtype(query_dtype)?;
+         match positions {
+             None => unsafe {
+@@ -1014,11 +1014,11 @@
+                     sin_cache as *const core::ffi::c_void,
+                     neox,
+                     head_size as c_int,
+-                    num_tokens as c_long,
++                    num_tokens as i64,
+                     rot_dim as c_int,
+                     num_heads as c_int,
+                     0,
+-                    query_l.stride()[0] as c_long,
++                    query_l.stride()[0] as i64,
+                     0,
+                     internal_type,
+                     stream,
+@@ -1033,12 +1033,12 @@
+                     positions as *const core::ffi::c_void,
+                     neox,
+                     head_size as c_int,
+-                    num_tokens as c_long,
++                    num_tokens as i64,
+                     rot_dim as c_int,
+                     seq_len as c_int,
+                     num_heads as c_int,
+                     0,
+-                    query_l.stride()[0] as c_long,
++                    query_l.stride()[0] as i64,
+                     0,
+                     internal_type,
+                     stream,

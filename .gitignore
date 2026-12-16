@@ -23,3 +23,6 @@ SCRATCH.md
 
 # release tarballs
 /dist
+
+# local Windows test VM (disk image, ISOs)
+/vm

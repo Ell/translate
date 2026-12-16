@@ -1,13 +1,16 @@
 name: Release
 
-# Builds the CPU release tarball. On a `v*` tag it is attached to a draft
-# GitHub release; run by hand ("Run workflow") it is only kept as a
-# workflow artifact, to try the build without releasing anything.
+# Builds the CPU release tarball for Linux, and the CPU zip and the CUDA zip
+# for Windows. On a `v*` tag they are attached to a draft GitHub release.
+# Run by hand ("Run workflow"), it only keeps them as workflow artifacts.
+# That tries the build without releasing anything. A failed Windows build
+# does not hold back the draft. The draft is made without that zip.
+# Neither Windows job has run on GitHub yet.
 #
-# The CUDA tarball is not built here: compiling its GPU kernels needs more
-# memory and time than a hosted runner has. packaging/release-cuda.sh
+# The Linux CUDA tarball is not built here. Its FlashAttention kernels need
+# more memory and time than a hosted runner has. packaging/release-cuda.sh
 # builds it on a developer machine, in a container with the same Ubuntu as
-# this job, and adds it to the draft this workflow creates.
+# the cpu job, and adds it to the draft this workflow creates.
 
 on:
   push:
@@ -56,10 +59,121 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
 
+  windows-cpu:
+    name: windows-cpu
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/dist-windows-cpu"
+      - name: Build zip
+        run: packaging/dist-windows.ps1 cpu
+      - name: Smoke test
+        run: |
+          Expand-Archive (Get-Item dist/translate-*-cpu-x86_64-windows.zip).FullName -DestinationPath $env:RUNNER_TEMP
+          $exe = (Get-Item "$env:RUNNER_TEMP/translate-*-cpu-x86_64-windows/translate.exe").FullName
+          # Read all of it first. Cutting the pipe early would fail the write.
+          $help = & $exe help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $help | Select-Object -First 5
+      - uses: actions/upload-artifact@v7
+        with:
+          name: translate-windows-cpu
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  # The NVIDIA build for Windows. It is plain CUDA, for RTX 20xx and newer.
+  # It has no FlashAttention kernels, so it should fit on a hosted runner.
+  # It uses CUDA 13.0 because a driver refuses kernels from a toolkit newer
+  # than itself.
+  #
+  # `dist-windows.ps1 cuda` took 62 minutes from nothing on an 8-CPU
+  # machine, and one kernel file alone takes about half an hour on one
+  # core. The kernel cache skips that. A tag can only read a cache that a run on main saved,
+  # so run the workflow by hand on main first.
+  windows-cuda:
+    name: windows-cuda
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      CUDA_VERSION: "13.0.3"
+      CUDNN_VERSION: "9.29.0.40"
+      CUDAFORGE_THREADS: 2
+      MISTRALRS_CUDA_BUILD_ROOT: ${{ github.workspace }}\.cuda-kernels
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: CUDA toolkit
+        run: |
+          $v = $env:CUDA_VERSION
+          $mm = ($v -split '\.')[0..1] -join '.'
+          $exe = Join-Path $env:RUNNER_TEMP "cuda_${v}_windows_network.exe"
+          Invoke-WebRequest "https://developer.download.nvidia.com/compute/cuda/$v/network_installers/cuda_${v}_windows_network.exe" -OutFile $exe
+          # Only the parts the build and the zip use, about 3.4 GB.
+          $parts = 'nvcc', 'cudart', 'thrust', 'crt', 'nvvm', 'cublas', 'cublas_dev',
+              'curand', 'curand_dev', 'nvrtc', 'nvrtc_dev', 'cufft', 'cufft_dev',
+              'nvptxcompiler', 'nvjitlink', 'nvfatbin', 'cuda_profiler_api', 'nvtx' |
+              ForEach-Object { "${_}_$mm" }
+          $p = Start-Process $exe -ArgumentList (@('-s') + $parts) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA installer: exit code $($p.ExitCode)" }
+          $cuda = "$env:ProgramFiles\NVIDIA GPU Computing Toolkit\CUDA\v$mm"
+          Add-Content $env:GITHUB_ENV "CUDA_PATH=$cuda"
+          # nvcc is in bin, the toolkit's DLLs in bin\x64.
+          Add-Content $env:GITHUB_PATH "$cuda\bin"
+          Add-Content $env:GITHUB_PATH "$cuda\bin\x64"
+      # Nothing is compiled against cuDNN. Its DLLs go in the zip.
+      - name: cuDNN
+        run: |
+          $name = "cudnn-windows-x86_64-$($env:CUDNN_VERSION)_cuda$(($env:CUDA_VERSION -split '\.')[0])-archive"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          Invoke-WebRequest "https://developer.download.nvidia.com/compute/cudnn/redist/cudnn/windows-x86_64/$name.zip" -OutFile $zip
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          Remove-Item $zip
+          Add-Content $env:GITHUB_ENV "CUDNN_PATH=$env:RUNNER_TEMP\$name"
+      - name: Compiled GPU kernels
+        uses: actions/cache@v6
+        with:
+          path: .cuda-kernels
+          key: cuda-kernels-windows-${{ env.CUDA_VERSION }}-${{ hashFiles('Cargo.lock', 'packaging/dist-windows.ps1', 'packaging/patches/**') }}
+          restore-keys: cuda-kernels-windows-${{ env.CUDA_VERSION }}-
+      - name: Build zip
+        run: packaging/dist-windows.ps1 cuda
+      - name: Smoke test
+        run: |
+          Expand-Archive (Get-Item dist/translate-*-cuda-x86_64-windows.zip).FullName -DestinationPath $env:RUNNER_TEMP
+          $exe = (Get-Item "$env:RUNNER_TEMP/translate-*-cuda-x86_64-windows/translate.exe").FullName
+          # The exe has to start with only the DLLs in the zip.
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notlike '*NVIDIA GPU Computing Toolkit*' }) -join ';'
+          # Read all of it first. Cutting the pipe early would fail the write.
+          $help = & $exe help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $help | Select-Object -First 5
+      - uses: actions/upload-artifact@v7
+        with:
+          name: translate-windows-cuda
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  # The Linux tarball decides whether there is a release. A Windows zip is
+  # added when its job succeeded, and left out when it failed.
   publish:
     name: draft release
-    if: github.event_name == 'push'
-    needs: cpu
+    if: always() && github.event_name == 'push' && needs.cpu.result == 'success'
+    needs: [cpu, windows-cpu, windows-cuda]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v8
@@ -70,5 +184,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/*.tar.gz dist/*.sha256 \
+          shopt -s nullglob
+          files=(dist/*.tar.gz dist/*.zip dist/*.sha256)
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" --draft --generate-notes --title "$GITHUB_REF_NAME"

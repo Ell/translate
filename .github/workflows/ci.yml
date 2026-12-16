@@ -45,3 +45,24 @@ jobs:
           for script in install.sh packaging/*.sh; do
             bash -n "$script"
           done
+
+  windows:
+    name: build + test (Windows, CPU)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # aws-lc-sys (TLS, pulled in by mistral.rs) assembles with NASM, which
+      # the runner lacks: use the objects the crate ships instead.
+      AWS_LC_SYS_PREBUILT_NASM: 1
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --locked --no-default-features --all-targets
+      - name: Test
+        run: cargo test --locked --no-default-features
