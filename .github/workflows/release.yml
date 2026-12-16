@@ -5,7 +5,7 @@ name: Release
 # Run by hand ("Run workflow"), it only keeps them as workflow artifacts.
 # That tries the build without releasing anything. A failed Windows build
 # does not hold back the draft. The draft is made without that zip.
-# Neither Windows job has run on GitHub yet.
+# Both Windows jobs have run by hand. Neither has run on a tag yet.
 #
 # The Linux CUDA tarball is not built here. Its FlashAttention kernels need
 # more memory and time than a hosted runner has. packaging/release-cuda.sh
@@ -91,14 +91,14 @@ jobs:
           if-no-files-found: error
 
   # The NVIDIA build for Windows. It is plain CUDA, for RTX 20xx and newer.
-  # It has no FlashAttention kernels, so it should fit on a hosted runner.
+  # It has no FlashAttention kernels, so it fits on a hosted runner.
   # It uses CUDA 13.0 because a driver refuses kernels from a toolkit newer
   # than itself.
   #
-  # `dist-windows.ps1 cuda` took 62 minutes from nothing on an 8-CPU
-  # machine, and one kernel file alone takes about half an hour on one
-  # core. The kernel cache skips that. A tag can only read a cache that a run on main saved,
-  # so run the workflow by hand on main first.
+  # With an empty kernel cache the job took 70 minutes on a hosted runner.
+  # One kernel file takes about half an hour on one core. The kernel cache
+  # skips that. A tag can only read a cache that a run on main saved, so
+  # run the workflow by hand on main first.
   windows-cuda:
     name: windows-cuda
     runs-on: windows-2022

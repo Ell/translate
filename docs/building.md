@@ -141,8 +141,8 @@ cargo build --release --no-default-features
 from the Visual Studio redistributable folder. It finds that folder
 through `VCToolsRedistDir`, or through `vswhere` when that isn't set, and
 stops if the DLLs aren't there. It took 28 minutes on 8 cores. The
-Release workflow is set up to run it on a GitHub Windows runner, but it
-hasn't run there yet. If NASM isn't on your `PATH`, the script sets
+Release workflow runs it on a GitHub Windows runner, where the job took
+30 minutes. If NASM isn't on your `PATH`, the script sets
 `AWS_LC_SYS_PREBUILT_NASM=1`. Set it yourself for a plain `cargo build`.
 
 ### CUDA on Windows
@@ -174,10 +174,11 @@ on. A driver refuses kernels built with a toolkit newer than itself. With CUDA 1
 the build failed to load its kernels on a driver for CUDA 13.2
 (`CUDA_ERROR_UNSUPPORTED_PTX_VERSION`). With CUDA 13.0 it worked.
 
-A build from nothing took 62 minutes on 8 cores. One kernel file takes
-about half of that on one core. Set `MISTRALRS_CUDA_BUILD_ROOT` to a
-folder to keep the compiled kernels for the next build. Use a new folder
-when you change the toolkit version.
+A build from nothing took 62 minutes on 8 cores, and 70 minutes in the
+Release workflow on GitHub. One kernel file takes about half an hour on
+one core. Set `MISTRALRS_CUDA_BUILD_ROOT` to a folder to keep the
+compiled kernels for the next build. Use a new folder when you change
+the toolkit version.
 
 What the zip needs at run time is in
 [windows.md](windows.md#the-cuda-zip). FlashAttention hasn't been tried
@@ -185,16 +186,15 @@ on Windows.
 
 ## Releasing
 
-A release has a CPU tarball and a CUDA tarball for Linux. It should
-also get a CPU zip and a CUDA zip for Windows. They're built in
-different places.
+A release has a CPU tarball and a CUDA tarball for Linux, and a CPU zip
+and a CUDA zip for Windows. They're built in different places.
 
 1. Run the Release workflow by hand on main, so the tag build can use
    its kernel cache. Then set the version in `Cargo.toml`, commit, and
    push a `v<version>` tag. The Release workflow on GitHub builds the CPU
    tarball and creates a draft release with it. It also has a job for
-   each Windows zip. Neither has run on GitHub yet. A Windows job that
-   fails doesn't stop the release. Its zip is left out.
+   each Windows zip. Both have run by hand, but not on a tag yet. A
+   Windows job that fails doesn't stop the release. Its zip is left out.
 2. With that tag checked out, run `packaging/release-cuda.sh v<version>`.
    It builds the CUDA tarball in a Docker container and adds it to the
    draft. The host doesn't need the CUDA toolkit.

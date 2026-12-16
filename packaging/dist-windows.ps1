@@ -4,8 +4,8 @@
 #   pwsh packaging\dist-windows.ps1 cpu     no GPU needed
 #   pwsh packaging\dist-windows.ps1 cuda    NVIDIA
 #
-# Windows PowerShell 5.1 runs it too. The release workflow is set up to run
-# both variants on GitHub Windows runners. Neither has run there yet.
+# Windows PowerShell 5.1 runs it too. The release workflow runs both
+# variants on GitHub Windows runners.
 #
 # Needs Rust (MSVC toolchain) and the Visual Studio C++ build tools. The
 # cuda variant also needs git and the CUDA toolkit, with nvcc on PATH and
