@@ -23,13 +23,14 @@ The screenshots are a made-up test scene, not a real game.
 
 ## Requirements
 
-- Linux on x86-64.
+- Linux on x86-64, or Windows 10 or 11. Windows support is new. See
+  [docs/windows.md](docs/windows.md).
 - Hyprland, Sway, another wlroots compositor, or X11. GNOME, KDE and
   COSMIC work through XWayland. See [Desktop support](#desktop-support).
 - An NVIDIA GPU with about 8 GB of VRAM free. A 4090 translates a line in
   110 to 190 ms. CPU works, but translation is slow on it.
 - On Wayland: `slurp` and `wl-clipboard`.
-- cuDNN 9 for OCR on the GPU. Without it OCR runs on the CPU.
+- On Linux: cuDNN 9 for OCR on the GPU. Without it OCR runs on the CPU.
 - A tray (waybar or a panel) if you want the tray icon.
 
 ## Install
@@ -190,10 +191,14 @@ translate help           # everything, including dev tools
 | river, labwc, Wayfire, niri, other wlroots | the screen under the overlay | no `auto`, no pause on focus change |
 | X11, any window manager | the game window | no `translate keys` |
 | GNOME, KDE Plasma, COSMIC on Wayland | the game window, if the game is an X11 client | runs through XWayland |
+| Windows 10, 11 | the game window | new. No voice subtitles or dubbing |
 
 I use Hyprland every day. X11 was tested on a bare X server. I haven't
 run Sway or the other compositors for real yet. Setup for each one is in
-[docs/desktops.md](docs/desktops.md).
+[docs/desktops.md](docs/desktops.md). I tested Windows in a Windows 11
+virtual machine and on a rented machine with an NVIDIA T4. I haven't
+tried a real game or Windows 10. Windows setup is in
+[docs/windows.md](docs/windows.md).
 
 ## Config
 
@@ -268,6 +273,7 @@ are kept as context so names stay the same.
 ## More docs
 
 - [Setup for each desktop](docs/desktops.md)
+- [Windows](docs/windows.md)
 - [Building from source and making a release](docs/building.md)
 - [Dubbing and the decision model](docs/dubbing.md)
 
